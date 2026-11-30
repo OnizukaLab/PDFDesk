@@ -1,0 +1,210 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+import pymupdf as pdf
+from PIL import Image
+
+from ai_edits import parse_proposal
+from pdf_document import (
+    HIGHLIGHTS, Mark, TextEditBatch, apply_text_edits, editable_lines, export_pdf,
+    file_signature, highlight_boxes,
+    make_text_edit, page_text_for_chat, preview_highlights, search_document,
+    select_page_text, text_line_at,
+)
+
+
+class PdfExportTest(unittest.TestCase):
+    def source(self, *, rotated=False):
+        with pdf.open() as document:
+            page = document.new_page(width=300, height=220)
+            page.insert_text((30, 50), "CONFIDENTIAL")
+            page.insert_text((30, 110), "Visible text")
+            page.add_text_annot(pdf.Point(180, 170), "hidden comment")
+            document.embfile_add("private.txt", b"hidden attachment")
+            if rotated:
+                page.set_cropbox(pdf.Rect(10, 10, 290, 210))
+                page.set_rotation(90)
+            return document.tobytes()
+
+    def test_highlights_preserve_text_and_save_all_four_colors(self):
+        source = self.source()
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "highlights.pdf"
+            marks = tuple(
+                Mark(0, color, ((29, 39 + 15 * n, 116, 53 + 15 * n),))
+                for n, color in enumerate(HIGHLIGHTS)
+            )
+            export_pdf(source, None, marks, path)
+            with pdf.open(path) as output:
+                page = output[0]
+                self.assertIn("Visible text", page.get_text())
+                annotations = list(page.annots(types=(pdf.PDF_ANNOT_HIGHLIGHT,)))
+                self.assertEqual(len(annotations), 4)
+                for annotation, (_, expected) in zip(annotations, HIGHLIGHTS.values(), strict=True):
+                    self.assertEqual(annotation.blendmode, "Multiply")
+                    for actual, component in zip(annotation.colors["stroke"], expected, strict=True):
+                        self.assertAlmostEqual(actual, component, places=5)
+
+    def test_rotated_redaction_removes_pixels_and_hidden_source_data(self):
+        source = self.source(rotated=True)
+        with pdf.open(stream=source) as original:
+            page = original[0]
+            transform = page.rotation_matrix
+            rectangle = (page.search_for("CONFIDENTIAL")[0] + (-3, -3, 3, 3)) * transform
+            visible = page.search_for("Visible text")[0] * transform
+            before = page.get_pixmap()
+        marks = (
+            Mark(0, "墨消し", (tuple(rectangle),)),
+            Mark(0, "黄", (tuple(visible),)),
+            Mark(0, "緑", (tuple(rectangle),)),
+        )
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "redacted.pdf"
+            export_pdf(source, None, marks, path)
+            with pdf.open(path) as output:
+                page = output[0]
+                after = page.get_pixmap(annots=False)
+                self.assertEqual(page.get_text(), "")
+                self.assertEqual(output.embfile_count(), 0)
+                self.assertEqual(output.metadata["title"], "")
+                self.assertEqual([a.type[0] for a in page.annots()], [pdf.PDF_ANNOT_HIGHLIGHT])
+                center_x = int((rectangle.x0 + rectangle.x1) / 2)
+                center_y = int((rectangle.y0 + rectangle.y1) / 2)
+                self.assertEqual(after.pixel(center_x, center_y), (0, 0, 0))
+                self.assertEqual(after.pixel(10, 10), before.pixel(10, 10))
+                self.assertEqual(len(page.get_images()), 1)
+                image_xref = page.get_images()[0][0]
+                image = pdf.Pixmap(output, image_xref)
+                mask_in_image = pdf.Rect(
+                    rectangle.x0 * image.width / page.rect.width,
+                    rectangle.y0 * image.height / page.rect.height,
+                    rectangle.x1 * image.width / page.rect.width,
+                    rectangle.y1 * image.height / page.rect.height,
+                ).irect
+                self.assertEqual(
+                    set(image.pixel(x, y) for x in range(mask_in_image.x0, mask_in_image.x1)
+                        for y in range(mask_in_image.y0, mask_in_image.y1)),
+                    {(0, 0, 0)},
+                )
+            for marker in (b"CONFIDENTIAL", b"hidden comment", b"hidden attachment"):
+                self.assertNotIn(marker, path.read_bytes())
+
+    def test_japanese_highlight_snaps_to_characters(self):
+        with pdf.open() as source:
+            page = source.new_page()
+            page.insert_text((30, 60), "一二三四", fontname="japan", fontsize=16)
+            boxes = highlight_boxes(page, pdf.Rect(47, 44, 61, 66))
+            self.assertEqual(len(boxes), 1)
+            self.assertAlmostEqual(boxes[0][0], 46, places=1)
+            self.assertAlmostEqual(boxes[0][2], 62, places=1)
+
+    def test_multiply_preview_and_saved_annotation_preserve_black(self):
+        mark = Mark(0, "緑", ((20, 20, 60, 60),))
+        base = Image.new("RGB", (80, 80), "white")
+        base.putpixel((40, 40), (0, 0, 0))
+        preview = preview_highlights(base, [mark], 1)
+        self.assertEqual(preview.getpixel((40, 40)), (0, 0, 0))
+        self.assertNotEqual(preview.getpixel((21, 40)), (255, 255, 255))
+        self.assertEqual(preview.getpixel((70, 70)), (255, 255, 255))
+        with pdf.open() as original, TemporaryDirectory() as folder:
+            page = original.new_page(width=80, height=80)
+            page.draw_rect(pdf.Rect(30, 30, 50, 50), fill=(0, 0, 0), color=None)
+            path = Path(folder) / "multiply.pdf"
+            export_pdf(original.tobytes(), None, [mark], path)
+            with pdf.open(path) as rendered:
+                pixels = rendered[0].get_pixmap()
+                self.assertEqual(pixels.pixel(40, 40), (0, 0, 0))
+                self.assertNotEqual(pixels.pixel(23, 40), (255, 255, 255))
+
+    def test_search_and_chat_skip_pending_redaction_on_rotated_page(self):
+        with pdf.open(stream=self.source(rotated=True)) as source:
+            page = source[0]
+            hidden = page.search_for("CONFIDENTIAL")[0] * page.rotation_matrix
+            masks = [Mark(0, "墨消し", (tuple(hidden),))]
+            self.assertEqual(list(search_document(source, "confidential", masks)), [])
+            found = list(search_document(source, "Visible", masks))
+            self.assertEqual(found[0][0], 0)
+            self.assertIn("Visible", found[0][2])
+            self.assertIn("Visible", page_text_for_chat(page, masks))
+            self.assertNotIn("CONFIDENTIAL", page_text_for_chat(page, masks))
+
+    def test_overwrite_refuses_to_replace_externally_modified_file(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "overwrite.pdf"
+            original = self.source()
+            path.write_bytes(original)
+            expected = file_signature(path.stat())
+            path.write_bytes(b"new external content")
+            with self.assertRaises(OSError):
+                export_pdf(original, None, [], path, expected)
+            self.assertEqual(path.read_bytes(), b"new external content")
+            self.assertEqual(list(Path(folder).iterdir()), [path])
+
+    def test_text_selection_keeps_line_breaks_and_omits_masked_glyphs(self):
+        with pdf.open() as source:
+            page = source.new_page()
+            page.insert_text((25, 50), "Read this first")
+            page.insert_text((25, 70), "SECRET then this")
+            page.set_rotation(90)
+            transform = page.rotation_matrix
+            first = page.search_for("this first")[0] * transform
+            second = page.search_for("then this")[0] * transform
+            hidden = page.search_for("SECRET")[0] * transform
+            text, boxes = select_page_text(
+                page, ((first.x0 + first.x1) / 2, first.y0 + 0.2),
+                ((second.x0 + second.x1) / 2, second.y1 - 0.2),
+                [Mark(0, "墨消し", (tuple(hidden),))],
+            )
+            self.assertEqual(" ".join(text.split()), "this first then this")
+            self.assertIn("\n", text)
+            self.assertEqual(len(boxes), 2)
+            self.assertTrue(all(not pdf.Rect(box).intersects(hidden) for box in boxes))
+
+    def test_body_edit_stays_searchable_and_preserves_adjacent_text(self):
+        with pdf.open() as original, TemporaryDirectory() as folder:
+            page = original.new_page(width=300, height=240)
+            page.insert_text((20, 72), "Line we will edit", fontsize=14)
+            page.insert_text((20, 90), "This line stays", fontsize=14)
+            page.set_rotation(90)
+            center = page.search_for("will")[0] * page.rotation_matrix
+            point = tuple((center.tl + center.br) / 2)
+            line = text_line_at(page, point, [])
+            edit = make_text_edit(0, line, "修正済み")
+            data = original.tobytes()
+            with pdf.open(stream=data) as preview:
+                apply_text_edits(preview, [edit])
+                self.assertTrue(preview[0].search_for("修正済み"))
+            path = Path(folder) / "edited.pdf"
+            export_pdf(data, None, [edit], path)
+            with pdf.open(path) as saved:
+                text = saved[0].get_text()
+                self.assertIn("修正済み", text)
+                self.assertIn("This line stays", text)
+                self.assertNotIn("Line we will edit", text)
+            self.assertIn("Line we will edit", original[0].get_text())
+
+    def test_ai_edits_validate_line_numbers_and_keep_other_lines(self):
+        with pdf.open() as source:
+            page = source.new_page(width=300, height=240)
+            page.insert_text((20, 72), "Change the title", fontsize=14)
+            page.insert_text((20, 100), "Leave this unchanged", fontsize=14)
+            lines = editable_lines(page, [])
+            for payload in (
+                '{"edits":[{"line":3,"text":"wrong"}]}',
+                '{"edits":[{"line":1,"text":"one"},{"line":1,"text":"two"}]}',
+                '{"edits":[{"line":1,"text":"a\\nb"}]}',
+            ):
+                with self.assertRaises(ValueError):
+                    parse_proposal(payload, 0, lines)
+            self.assertIn("Change the title", page.get_text())
+            edits, preview, _ = parse_proposal('{"edits":[{"line":1,"text":"New title"}]}', 0, lines)
+            self.assertIn("変更前　Change the title", preview)
+            self.assertIn("変更後　New title", preview)
+            apply_text_edits(source, [TextEditBatch(0, tuple(edits))])
+            self.assertIn("New title", source[0].get_text())
+            self.assertIn("Leave this unchanged", source[0].get_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

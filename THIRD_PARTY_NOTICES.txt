@@ -1,0 +1,27 @@
+PDFDesk uses the following third-party projects.
+
+PyMuPDF 1.28.2 and its MuPDF engine
+License: GNU Affero General Public License v3 or commercial license.
+Package and source distribution: https://pypi.org/project/PyMuPDF/1.28.2/#files
+PyMuPDF project: https://github.com/pymupdf/PyMuPDF
+MuPDF source and license: https://github.com/ArtifexSoftware/mupdf
+AGPL v3 text: https://www.gnu.org/licenses/agpl-3.0.txt
+
+Pillow 13.0.0
+License: HPND.
+Source and license: https://github.com/python-pillow/Pillow/tree/13.0.0
+
+TkinterDnD2 0.7.0 and TkDND
+Package, metadata and source distribution: https://pypi.org/project/tkinterdnd2/0.7.0/#files
+TkDND source and license: https://github.com/petasis/tkdnd
+
+Python and Tcl/Tk
+Python source and license: https://www.python.org/downloads/source/
+Tcl/Tk source and licenses: https://www.tcl.tk/software/tcltk/download.html
+
+PyInstaller 6.22.3
+License: GNU GPL with a bootloader exception; selected files are under Apache-2.0.
+Source and license: https://github.com/pyinstaller/pyinstaller/tree/v6.22.3
+
+Inno Setup installer technology
+Source and license: https://github.com/jrsoftware/issrc
