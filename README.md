@@ -13,7 +13,7 @@ Windows 11 x64 用の PDF ビューアー兼エディターです。ドラッグ
 セットアップは未署名です。ファイルの SHA-256 は Releases の記載と比較できます。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\PDFDesk-Setup-0.1.10-x64.exe
+Get-FileHash -Algorithm SHA256 .\PDFDesk-Setup-0.1.12-x64.exe
 ```
 
 ## 使い方
