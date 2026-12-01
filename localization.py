@@ -32,6 +32,7 @@ TRANSLATIONS = {
     "行を編集": ("Edit Line", "编辑行"),
     "ハイライト": ("Highlight", "高亮"),
     "Delete   選択したハイライトを削除": ("Delete   Remove the selected highlight", "Delete   删除选中的高亮"),
+    "単語をダブルクリックしてハイライト": ("Double-click a word to highlight it", "双击词语即可高亮"),
     "ハイライトを削除しました · 保存すると PDF に反映します": (
         "Highlight removed · Save to write changes to the PDF", "已删除高亮 · 保存后写入 PDF",
     ),
@@ -55,8 +56,13 @@ TRANSLATIONS = {
     "コメントを更新しました · 保存すると PDF に反映します": (
         "Comment updated · Save to write it to the PDF", "评论已更新 · 保存后写入 PDF",
     ),
-    "ハイライトを追加しました · 「コメント入力…」でメモを追加": (
-        "Highlight added · Use Edit Note to add a comment", "已添加高亮 · 点击「编辑评论」添加评论",
+    "ハイライトを追加しました · 右クリックで操作を選択": (
+        "Highlight added · Right-click for actions", "已添加高亮 · 右键点击选择操作",
+    ),
+    "{service} に用語を質問": ("Ask {service} about this term", "向 {service} 查询术语"),
+    "PDFで選んだ語句「{text}」の意味と使われ方を説明してください。": (
+        "Explain the meaning and usage of this term or phrase selected in the PDF: “{text}”",
+        "请解释从 PDF 选取的词语“{text}”的含义和用法。",
     ),
     "元に戻す": ("Undo", "撤销"),
     "元に戻せませんでした": ("Could Not Undo", "无法撤销"),
@@ -226,8 +232,8 @@ TRANSLATIONS = {
     ),
     "Ctrl+クリック   Web リンクを開く": ("Ctrl+click   Open web link", "Ctrl+单击   打开网页链接"),
     "色か墨消しを選び、範囲をドラッグ": ("Choose a color or Redact, then drag over the area", "选择颜色或涂黑，然后拖选范围"),
-    "ハイライトを右クリックしてコメント入力": (
-        "Right-click a highlight to edit its comment", "右键点击高亮以编辑评论",
+    "ハイライトを右クリックしてコメント入力や用語の質問": (
+        "Right-click a highlight to edit its comment or ask about the term", "右键点击高亮以编辑评论或查询术语",
     ),
     "Shift+Enter   入力したコメントを適用": (
         "Shift+Enter   Apply the comment", "Shift+Enter   应用评论",

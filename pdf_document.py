@@ -17,6 +17,13 @@ HIGHLIGHTS = {
     "赤": ("#fb7185", (1.0, 0.34, 0.40)),
 }
 HIGHLIGHT_OPACITY = 0.35
+HIRAGANA = "\u3041-\u309f"
+KATAKANA = "\u30a1-\u30fa\u30fc-\u30ff\uff66-\uff9f"
+IDEOGRAPHS = "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af"
+ALPHANUMERIC = rf"(?:(?![{HIRAGANA}{KATAKANA}{IDEOGRAPHS}])[^\W_]|[\u0300-\u036f])+"
+WORD_PATTERN = re.compile(
+    rf"[{HIRAGANA}]+|[{KATAKANA}]+|[{IDEOGRAPHS}]+|{ALPHANUMERIC}(?:['’_\-‐‑]{ALPHANUMERIC})*"
+)
 
 
 @dataclass(frozen=True)
@@ -189,6 +196,35 @@ def page_text_for_chat(page, marks):
     return extract_text(page, masks)
 
 
+def text_in_highlight(page, boxes, marks):
+    regions = [pdf.Rect(box) for box in boxes]
+    transform = page.rotation_matrix
+    masks = highlight_redaction_masks(page, marks)
+    lines = []
+    for line in page_lines(page, raw=True):
+        if not any(region.intersects(pdf.Rect(line["bbox"]) * transform) for region in regions):
+            continue
+        characters = []
+        for span in line["spans"]:
+            for glyph in span["chars"]:
+                bounds = pdf.Rect(glyph["bbox"]) * transform
+                center = (bounds.tl + bounds.br) / 2
+                covered = any(center in region for region in regions)
+                masked = any(bounds.intersects(mask) for mask in masks)
+                characters.append(glyph["c"] if covered and not masked else " ")
+        text = " ".join("".join(characters).split())
+        if text:
+            lines.append(text)
+    return " ".join(lines)
+
+
+def highlight_redaction_masks(page, marks):
+    masks = [pdf.Rect(box) for mark in marks if mark.page == page.number and mark.tool == "墨消し"
+             for box in mark.boxes]
+    masks.extend(annot.rect * page.rotation_matrix for annot in page.annots(types=(pdf.PDF_ANNOT_REDACT,)))
+    return masks
+
+
 def extract_text(page, masks, *, clip=None):
     if not masks:
         return page.get_text() if clip is None else page.get_textbox(clip)
@@ -235,6 +271,32 @@ def drag_text_range(page, start, end):
 
     first, last = sorted((nearest(start), nearest(end)))
     return lines, first, last
+
+
+def word_highlight_at(page, point, marks):
+    dragged = drag_text_range(page, point, point)
+    if dragged is None:
+        return ()
+    lines, (line_index, index), _ = dragged
+    glyphs = lines[line_index][1]
+    if pdf.Point(point) not in glyphs[index][1]:
+        return ()
+    text = "".join(letter for letter, _ in glyphs)
+    offset = sum(len(letter) for letter, _ in glyphs[:index])
+    word = next((match for match in WORD_PATTERN.finditer(text) if match.start() <= offset < match.end()), None)
+    if word is None:
+        return ()
+    masks = highlight_redaction_masks(page, marks)
+    bounds = pdf.Rect()
+    offset = 0
+    for letter, glyph_bounds in glyphs:
+        end = offset + len(letter)
+        if end > word.start() and offset < word.end():
+            if any(glyph_bounds.intersects(mask) for mask in masks):
+                return ()
+            bounds |= glyph_bounds
+        offset = end
+    return (tuple(bounds),) if not bounds.is_empty else ()
 
 
 def select_page_text(page, start, end, marks, *, text_start_only=False):

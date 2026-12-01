@@ -11,7 +11,7 @@ from pdf_document import (
     HIGHLIGHTS, HighlightComment, HighlightDeletion, Mark, TextEditBatch, apply_text_edits, editable_lines,
     export_pdf, file_signature, highlight_boxes, highlight_notes,
     make_text_edit, page_text_for_chat, preview_highlights, search_document,
-    select_page_text, selected_text_line, text_line_at,
+    select_page_text, selected_text_line, text_in_highlight, text_line_at, word_highlight_at,
 )
 
 
@@ -46,6 +46,40 @@ class PdfExportTest(unittest.TestCase):
                     self.assertEqual(annotation.blendmode, "Multiply")
                     for actual, component in zip(annotation.colors["stroke"], expected, strict=True):
                         self.assertAlmostEqual(actual, component, places=5)
+
+    def test_highlight_lookup_uses_only_unmasked_text_on_rotated_page(self):
+        with pdf.open() as document:
+            page = document.new_page(width=300, height=220)
+            page.insert_text((30, 50), "Before: Alpha Beta. After.")
+            page.insert_text((30, 90), "A separate line")
+            page.set_rotation(90)
+            transform = page.rotation_matrix
+            boxes = (tuple(page.search_for("Alpha Beta")[0] * transform),)
+            mask = (tuple(page.search_for("Beta")[0] * transform),)
+            self.assertEqual(text_in_highlight(page, boxes, ()), "Alpha Beta")
+            self.assertEqual(text_in_highlight(page, boxes, (Mark(0, "墨消し", mask),)), "Alpha")
+            page.add_redact_annot(page.search_for("Beta")[0])
+            self.assertEqual(text_in_highlight(page, boxes, ()), "Alpha")
+
+    def test_word_highlight_uses_clicked_token_and_skips_punctuation(self):
+        with pdf.open() as document:
+            page = document.new_page(width=320, height=220)
+            page.insert_text((30, 50), "Before B-trees, after.")
+            page.insert_text((30, 90), "研究のアルゴリズムを確認", fontname="japan")
+            page.set_rotation(90)
+            transform = page.rotation_matrix
+
+            def center(text):
+                area = page.search_for(text)[0] * transform
+                point = (area.tl + area.br) / 2
+                return point.x, point.y
+
+            for glyph, expected in (("-", "B-trees"), ("ゴ", "アルゴリズム"), ("研", "研究")):
+                boxes = word_highlight_at(page, center(glyph), ())
+                self.assertEqual(text_in_highlight(page, boxes, ()), expected)
+            self.assertEqual(word_highlight_at(page, center(","), ()), ())
+            mask = (tuple(page.search_for("trees")[0] * transform),)
+            self.assertEqual(word_highlight_at(page, center("-"), (Mark(0, "墨消し", mask),)), ())
 
     def test_rotated_redaction_removes_pixels_and_hidden_source_data(self):
         source = self.source(rotated=True)

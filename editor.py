@@ -24,7 +24,7 @@ from pdf_document import (
     HIGHLIGHTS, HighlightComment, HighlightDeletion, HighlightNote, LinkEdit, Mark, TextEditBatch,
     apply_document_edits, editable_lines, export_pdf, file_signature, group_marks, highlight_boxes, highlight_notes, is_web_url,
     make_text_edit, open_document, page_links, page_text_for_chat, preview_highlights,
-    search_document, select_page_text, selected_text_line, text_line_at,
+    search_document, select_page_text, selected_text_line, text_in_highlight, text_line_at, word_highlight_at,
 )
 from windows_print import print_pdf
 from version import APP_VERSION
@@ -270,8 +270,9 @@ class Editor:
         self.canvas.bind("<B1-Motion>", self.move_drag)
         self.canvas.bind("<ButtonRelease-1>", self.end_drag)
         self.canvas.bind("<Control-ButtonRelease-1>", self.open_page_link)
-        self.canvas.bind("<Double-Button-1>", self.edit_text)
+        self.canvas.bind("<Double-Button-1>", self.double_click_page)
         self.canvas.bind("<ButtonRelease-3>", self.right_click_highlight)
+        self.selection_menu = tk.Menu(self.canvas, tearoff=False)
         self.canvas.bind("<MouseWheel>", self.scroll)
         self.canvas.bind("<Control-c>", self.copy_selection)
         self.canvas.bind("<Delete>", self.delete_selected_highlight)
@@ -312,7 +313,8 @@ class Editor:
         mode_shortcuts = {
             "コメント": (
                 "色か墨消しを選び、範囲をドラッグ",
-                "ハイライトを右クリックしてコメント入力",
+                "単語をダブルクリックしてハイライト",
+                "ハイライトを右クリックしてコメント入力や用語の質問",
                 "Delete   選択したハイライトを削除",
                 "Shift+Enter   入力したコメントを適用",
                 "「コメント一覧」の項目を選ぶと該当箇所へ移動",
@@ -651,13 +653,43 @@ class Editor:
                      if any(position in pdf.Rect(box) for box in note.boxes)), None)
 
     def right_click_highlight(self, event):
-        if self.mode != "コメント" or self.exporting or self.document is None or self.image_size is None:
+        if self.exporting or self.document is None or self.image_size is None:
             return
-        note = self.highlight_at(self.point_at(event))
-        if note is not None:
+        point = self.point_at(event)
+        if point is None:
+            return
+        note = self.highlight_at(point)
+        selection = self.text_selection
+        if selection and selection[0] == self.index and any(pdf.Point(point) in pdf.Rect(box) for box in selection[2]):
+            boxes = selection[2]
+        elif note is not None:
+            boxes = note.boxes
+        else:
+            return
+        self.canvas.focus_set()
+        if note is not None and self.mode == "コメント":
             self.select_highlight(note)
-            self.edit_highlight_comment()
-            return "break"
+        excerpt = text_in_highlight(self.document[self.index], boxes, self.marks)
+        menu = self.selection_menu
+        menu.delete(0, "end")
+        menu.add_command(
+            label=self.tr("{service} に用語を質問", service=self.chat_service),
+            command=lambda: self.ask_about_selection(excerpt), state="normal" if excerpt else "disabled",
+        )
+        if note is not None and self.mode == "コメント":
+            menu.add_command(label=self.tr("コメント入力…"), command=self.edit_highlight_comment,
+                             state="normal" if self.can_edit_comment() else "disabled")
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def ask_about_selection(self, excerpt):
+        if not self.chat_panel.winfo_manager():
+            self.toggle_chat()
+        question = self.tr("PDFで選んだ語句「{text}」の意味と使われ方を説明してください。", text=excerpt)
+        self.send_chat(question=question, attach=False)
 
     def paint_comment_selection(self):
         self.canvas.delete("comment_selection")
@@ -979,7 +1011,7 @@ class Editor:
             question = contents.get("1.0", "end-1c").strip()
             if not question:
                 status.configure(text=self.tr("再送するテキストを入力してください。"))
-            elif self.send_chat(question=question, attach=attach.get(), editing=post.editing):
+            elif self.send_chat(question=question, attach=attach.get(), editing=post.editing, reposted=True):
                 dialog.destroy()
             else:
                 status.configure(text=self.chat_status.cget("text"))
@@ -1012,14 +1044,14 @@ class Editor:
                 context = {"page": self.index + 1, "text": text[:12_000], "truncated": len(text) > 12_000}
         return question, context
 
-    def send_chat(self, *, editing=False, question=None, attach=None):
+    def send_chat(self, *, editing=False, question=None, attach=None, reposted=False):
         service = self.chat_service
         executable, ask = (self.codex, ask_codex) if service == "Codex" else (self.claude, ask_claude)
         if self.chat_cancel is not None or not executable:
             self.set_chat_ready()
             return False
-        reposted = question is not None
-        if not reposted:
+        from_draft = question is None
+        if from_draft:
             question = self.chat_input.get("1.0", "end-1c")
         if attach is None:
             attach = self.attach_page[service].get()
@@ -1054,7 +1086,7 @@ class Editor:
         session = self.chat_session
         self.append_chat(session, service, "あなた", question, editing=editing, reposted=reposted,
                          attached_page=context["page"] if context else None)
-        if not reposted:
+        if from_draft:
             self.chat_input.delete("1.0", "end")
         history = session.recent_history(service)
         self.chat_cancel = Event()
@@ -1421,6 +1453,29 @@ class Editor:
         elif self.tool != "編集":
             self.drag = self.point_at(event)
 
+    def double_click_page(self, event):
+        if self.mode == "編集":
+            return self.edit_text(event)
+        if self.exporting or self.document is None or self.image_size is None:
+            return
+        if not self.document.permissions & pdf.PDF_PERM_ANNOTATE:
+            return "break"
+        point = self.point_at(event)
+        self.cancel_drag()
+        if point is None:
+            return "break"
+        boxes = word_highlight_at(self.document[self.index], point, self.marks)
+        if not boxes:
+            return "break"
+        existing = self.highlight_at(point)
+        if existing and len(existing.boxes) == 1 and all(
+            abs(a - b) < 0.1 for a, b in zip(existing.boxes[0], boxes[0], strict=True)
+        ):
+            self.select_highlight(existing)
+        else:
+            self.add_highlight(self.tool if self.tool in HIGHLIGHTS else "黄", boxes)
+        return "break"
+
     def edit_text(self, event):
         if self.mode != "編集" or self.tool != "編集" or self.exporting or self.image_size is None:
             return
@@ -1541,17 +1596,22 @@ class Editor:
             if min(selection.width, selection.height) * self.render_scale < 3:
                 return
             boxes = (tuple(selection),) if self.tool == "墨消し" else highlight_boxes(page, selection)
-        self.marks.append(Mark(self.index, self.tool, boxes))
         if self.tool in HIGHLIGHTS:
-            self.select_highlight(HighlightNote(self.index, boxes, "", mark_index=len(self.marks) - 1))
-            self.set_status(self.status, "ハイライトを追加しました · 「コメント入力…」でメモを追加")
-        elif self.tool == "墨消し":
-            if self.text_selection and self.text_selection[0] == self.index:
-                self.text_selection = None
-            if self.search_phrase:
-                self.refresh_search()
+            self.add_highlight(self.tool, boxes)
+            return
+        self.marks.append(Mark(self.index, self.tool, boxes))
+        if self.text_selection and self.text_selection[0] == self.index:
+            self.text_selection = None
+        if self.search_phrase:
+            self.refresh_search()
         self.paint_marks()
         self.update_controls()
+
+    def add_highlight(self, color, boxes):
+        self.marks.append(Mark(self.index, color, boxes))
+        self.select_highlight(HighlightNote(self.index, boxes, "", mark_index=len(self.marks) - 1))
+        self.set_status(self.status, "ハイライトを追加しました · 右クリックで操作を選択")
+        self.paint_marks()
 
     def copy_selection(self, _event=None):
         if not self.exporting and self.text_selection and self.text_selection[0] == self.index:
