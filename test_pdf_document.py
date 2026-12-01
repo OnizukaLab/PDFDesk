@@ -7,10 +7,10 @@ from PIL import Image
 
 from ai_edits import parse_proposal
 from pdf_document import (
-    HIGHLIGHTS, Mark, TextEditBatch, apply_text_edits, editable_lines, export_pdf,
-    file_signature, highlight_boxes,
+    HIGHLIGHTS, HighlightComment, Mark, TextEditBatch, apply_text_edits, editable_lines,
+    export_pdf, file_signature, highlight_boxes, highlight_notes,
     make_text_edit, page_text_for_chat, preview_highlights, search_document,
-    select_page_text, text_line_at,
+    select_page_text, selected_text_line, text_line_at,
 )
 
 
@@ -57,7 +57,9 @@ class PdfExportTest(unittest.TestCase):
         marks = (
             Mark(0, "墨消し", (tuple(rectangle),)),
             Mark(0, "黄", (tuple(visible),)),
-            Mark(0, "緑", (tuple(rectangle),)),
+            Mark(0, "緑", (tuple(rectangle), tuple(visible))),
+            HighlightComment(0, "keep this comment", mark_index=1),
+            HighlightComment(0, "remove this comment", mark_index=2),
         )
         with TemporaryDirectory() as folder:
             path = Path(folder) / "redacted.pdf"
@@ -68,7 +70,8 @@ class PdfExportTest(unittest.TestCase):
                 self.assertEqual(page.get_text(), "")
                 self.assertEqual(output.embfile_count(), 0)
                 self.assertEqual(output.metadata["title"], "")
-                self.assertEqual([a.type[0] for a in page.annots()], [pdf.PDF_ANNOT_HIGHLIGHT])
+                highlights = list(highlight_notes(output, ()))
+                self.assertEqual([note.text for note in highlights], ["keep this comment", ""])
                 center_x = int((rectangle.x0 + rectangle.x1) / 2)
                 center_y = int((rectangle.y0 + rectangle.y1) / 2)
                 self.assertEqual(after.pixel(center_x, center_y), (0, 0, 0))
@@ -87,8 +90,32 @@ class PdfExportTest(unittest.TestCase):
                         for y in range(mask_in_image.y0, mask_in_image.y1)),
                     {(0, 0, 0)},
                 )
-            for marker in (b"CONFIDENTIAL", b"hidden comment", b"hidden attachment"):
+            for marker in (b"CONFIDENTIAL", b"hidden comment", b"hidden attachment", b"remove this comment"):
                 self.assertNotIn(marker, path.read_bytes())
+
+    def test_highlight_comments_round_trip_and_can_be_updated_or_cleared(self):
+        source = self.source(rotated=True)
+        with pdf.open(stream=source) as original:
+            page = original[0]
+            box = tuple(page.search_for("Visible text")[0] * page.rotation_matrix)
+            marks = (Mark(0, "青", (box,)), HighlightComment(0, "確認済み\nReview complete", mark_index=0))
+            pending = list(highlight_notes(original, marks))
+            self.assertEqual([(note.mark_index, note.text) for note in pending], [(0, marks[1].text)])
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "notes.pdf"
+            export_pdf(source, None, marks, path)
+            for new_text, previous_text in (("修正後", marks[1].text), ("", "修正後")):
+                with pdf.open(path) as document:
+                    note, = highlight_notes(document, ())
+                    self.assertEqual(note.text, previous_text)
+                    for expected, actual in zip(box, note.boxes[0], strict=True):
+                        self.assertAlmostEqual(expected, actual, places=3)
+                    update = HighlightComment(0, new_text, xref=note.xref)
+                export_pdf(path.read_bytes(), None, (update,), path)
+            with pdf.open(path) as document:
+                note, = highlight_notes(document, ())
+                self.assertEqual(note.text, "")
+                self.assertIn("Visible text", document[0].get_text())
 
     def test_japanese_highlight_snaps_to_characters(self):
         with pdf.open() as source:
@@ -204,6 +231,21 @@ class PdfExportTest(unittest.TestCase):
             apply_text_edits(source, [TextEditBatch(0, tuple(edits))])
             self.assertIn("New title", source[0].get_text())
             self.assertIn("Leave this unchanged", source[0].get_text())
+
+    def test_replacement_of_selected_text_preserves_rest_of_line(self):
+        with pdf.open() as source:
+            page = source.new_page()
+            page.insert_text((25, 50), "Keep old phrase here")
+            page.insert_text((25, 78), "Next line")
+            page.set_rotation(90)
+            target = page.search_for("old phrase")[0] * page.rotation_matrix
+            x = (target.x0 + target.x1) / 2
+            line, left, right = selected_text_line(page, (x, target.y1 - .2), (x, target.y0 + .2), [])
+            self.assertEqual(line[0][left:right], "old phrase")
+            replacement = line[0][:left] + "new text" + line[0][right:]
+            apply_text_edits(source, [make_text_edit(0, line, replacement)])
+            self.assertIn("Keep new text here", source[0].get_text())
+            self.assertIn("Next line", source[0].get_text())
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 param(
-    [string] $Version = '0.1.0',
+    [string] $Version,
     [string] $InnoCompiler = 'ISCC.exe',
     [string] $Python = 'python'
 )
@@ -7,6 +7,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
 try {
+    $appVersion = & $Python -c 'from version import APP_VERSION; print(APP_VERSION)'
+    if ($LASTEXITCODE -ne 0 -or -not $appVersion) { throw 'Could not read the PDFDesk version.' }
+    if ($Version -and $Version -ne $appVersion) { throw "Update version.py to $Version before building." }
+    $Version = $appVersion
+
     & $Python -m venv .venv
     if ($LASTEXITCODE -ne 0) { throw 'Python virtual environment creation failed.' }
     $buildPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'

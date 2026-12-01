@@ -1,6 +1,3 @@
-#ifndef AppVersion
-  #define AppVersion "0.1.0"
-#endif
 #ifndef AppBinary
   #define AppBinary "build\app\PDFDesk.exe"
 #endif

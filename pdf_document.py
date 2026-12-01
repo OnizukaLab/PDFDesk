@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import os
 from pathlib import Path
@@ -22,6 +22,29 @@ class Mark:
     page: int
     tool: str
     boxes: tuple[tuple[float, float, float, float], ...]
+    comment: str = ""
+
+
+@dataclass(frozen=True)
+class HighlightComment:
+    page: int
+    text: str
+    xref: int | None = None
+    mark_index: int | None = None
+    tool = "highlight_comment"
+
+
+@dataclass(frozen=True)
+class HighlightNote:
+    page: int
+    boxes: tuple[tuple[float, float, float, float], ...]
+    text: str
+    xref: int | None = None
+    mark_index: int | None = None
+
+    @property
+    def key(self):
+        return self.page, self.xref, self.mark_index
 
 
 @dataclass(frozen=True)
@@ -77,8 +100,27 @@ def highlight_boxes(page, selection):
 def add_highlight(page, mark, transform):
     rectangles = [pdf.Rect(box) * transform for box in mark.boxes]
     annot = page.add_highlight_annot(rectangles)
+    if mark.comment:
+        annot.set_info(content=mark.comment)
     annot.set_colors(stroke=HIGHLIGHTS[mark.tool][1])
     annot.update(opacity=HIGHLIGHT_OPACITY, blend_mode="Multiply")
+
+
+def highlight_notes(document, marks, page_number=None):
+    updates = {(mark.page, mark.xref, mark.mark_index): mark.text
+               for mark in marks if isinstance(mark, HighlightComment)}
+    pages = document if page_number is None else (document[page_number],)
+    for page in pages:
+        for annot in page.annots(types=(pdf.PDF_ANNOT_HIGHLIGHT,)):
+            vertices = annot.vertices or ()
+            rects = [pdf.Quad(vertices[i:i + 4]).rect for i in range(0, len(vertices) - 3, 4)]
+            boxes = tuple(tuple(rect * page.rotation_matrix) for rect in (rects or [annot.rect]))
+            text = updates.get((page.number, annot.xref, None), annot.info.get("content") or "")
+            yield HighlightNote(page.number, boxes, text, xref=annot.xref)
+    for index, mark in enumerate(marks):
+        if mark.tool in HIGHLIGHTS and (page_number is None or mark.page == page_number):
+            text = updates.get((mark.page, None, index), mark.comment)
+            yield HighlightNote(mark.page, mark.boxes, text, mark_index=index)
 
 
 def preview_highlights(base, marks, scale):
@@ -143,20 +185,16 @@ def extract_text(page, masks, *, clip=None):
     return "\n".join(lines)
 
 
-def select_page_text(page, start, end, marks):
-    masks = [pdf.Rect(box) for mark in marks if mark.page == page.number and mark.tool == "墨消し"
-             for box in mark.boxes]
+def drag_text_range(page, start, end):
     transform = page.rotation_matrix
-    flags = pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES
     lines = []
-    for block in page.get_text("rawdict", flags=flags, sort=True)["blocks"]:
-        for line in block.get("lines", ()):
-            chars = [(char["c"], pdf.Rect(char["bbox"]) * transform)
-                     for span in line["spans"] for char in span["chars"]]
-            if chars:
-                lines.append((pdf.Rect(line["bbox"]) * transform, chars))
+    for line in page_lines(page, raw=True):
+        chars = [(char["c"], pdf.Rect(char["bbox"]) * transform)
+                 for span in line["spans"] for char in span["chars"]]
+        if chars:
+            lines.append((pdf.Rect(line["bbox"]) * transform, chars, line))
     if not lines:
-        return "", ()
+        return None
 
     def distance(value, low, high):
         return max(low - value, value - high, 0)
@@ -168,13 +206,25 @@ def select_page_text(page, start, end, marks):
             distance(point[1 - axis], lines[i][0][1 - axis], lines[i][0][3 - axis]),
         ))
         chars = lines[line_index][1]
-        char_index = min(range(len(chars)), key=lambda i: sum(
-            (point[axis] - (chars[i][1][axis] + chars[i][1][axis + 2]) / 2) ** 2
-            for axis in (0, 1)
+        char_index = min(range(len(chars)), key=lambda i: (
+            sum(distance(point[axis], chars[i][1][axis], chars[i][1][axis + 2]) ** 2 for axis in (0, 1)),
+            sum((point[axis] - (chars[i][1][axis] + chars[i][1][axis + 2]) / 2) ** 2 for axis in (0, 1)),
         ))
         return line_index, char_index
 
-    (first, start_char), (last, end_char) = sorted((nearest(start), nearest(end)))
+    first, last = sorted((nearest(start), nearest(end)))
+    return lines, first, last
+
+
+def select_page_text(page, start, end, marks, *, text_start_only=False):
+    dragged = drag_text_range(page, start, end)
+    if dragged is None:
+        return "", ()
+    lines, (first, start_char), (last, end_char) = dragged
+    if text_start_only and not any(pdf.Point(*start) in bounds for bounds, _, _ in lines):
+        return "", ()
+    masks = [pdf.Rect(box) for mark in marks if mark.page == page.number and mark.tool == "墨消し"
+             for box in mark.boxes]
     result = []
     boxes = []
     for index in range(first, last + 1):
@@ -199,16 +249,43 @@ def select_page_text(page, start, end, marks):
 
 
 def group_marks(marks):
+    pending_comments = {mark.mark_index: mark.text for mark in marks
+                        if isinstance(mark, HighlightComment) and mark.mark_index is not None}
     pages = {}
-    for mark in marks:
+    for index, mark in enumerate(marks):
+        if isinstance(mark, HighlightComment) and mark.mark_index is not None:
+            continue
+        if index in pending_comments:
+            mark = replace(mark, comment=pending_comments[index])
         pages.setdefault(mark.page, []).append(mark)
     return pages
 
 
-def page_lines(page):
-    flags = pdf.TEXTFLAGS_DICT & ~pdf.TEXT_PRESERVE_IMAGES
-    return [line for block in page.get_text("dict", flags=flags, sort=True)["blocks"]
+def page_lines(page, *, raw=False):
+    flags = pdf.TEXTFLAGS_RAWDICT if raw else pdf.TEXTFLAGS_DICT
+    kind = "rawdict" if raw else "dict"
+    return [line for block in page.get_text(kind, flags=flags & ~pdf.TEXT_PRESERVE_IMAGES, sort=True)["blocks"]
             for line in block.get("lines", ())]
+
+
+def selected_text_line(page, start, end, marks):
+    dragged = drag_text_range(page, start, end)
+    if dragged is None:
+        raise ValueError("選択範囲に変更できる文字がありません。")
+    lines, (first, left), (last, right) = dragged
+    if first != last:
+        raise ValueError("同じ行の中で変更したい文字を選択してください。")
+    line = editable_line(page, lines[first][2], [item[2] for item in lines], marks)
+    if line is None:
+        raise ValueError("選択範囲に変更できる文字がありません。")
+    text = line[0]
+    right += 1
+    selected = text[left:right]
+    if not selected.strip():
+        raise ValueError("選択範囲に変更できる文字がありません。")
+    left += len(selected) - len(selected.lstrip())
+    right -= len(selected) - len(selected.rstrip())
+    return line, left, right
 
 
 def text_line_at(page, display_point, marks):
@@ -243,7 +320,8 @@ def editable_line(page, line, lines, marks):
            if mark.page == page.number and mark.tool == "墨消し" for box in mark.boxes):
         raise ValueError("墨消しを指定した範囲と重なる行は編集できません。")
     spans = line["spans"]
-    original = "".join(span["text"] for span in spans)
+    original = "".join(span["text"] if "text" in span else "".join(char["c"] for char in span["chars"])
+                       for span in spans)
     if not original.strip():
         return None
     origin = spans[0]["origin"]
@@ -294,6 +372,12 @@ def apply_highlights(source, page_marks):
         for mark in entries:
             if mark.tool in HIGHLIGHTS:
                 add_highlight(page, mark, page.derotation_matrix)
+            elif isinstance(mark, HighlightComment):
+                if mark.text:
+                    page.load_annot(mark.xref).set_info(content=mark.text)
+                else:
+                    # set_info ignores empty content. Remove the PDF key to clear the comment.
+                    source.xref_set_key(mark.xref, "Contents", "null")
 
 
 def rasterize(source, output, page_marks, page_numbers=None):
@@ -336,7 +420,8 @@ def rasterize(source, output, page_marks, page_numbers=None):
                 pdf.Rect(box).intersects(area) for area in redactions
             ))
             if boxes:
-                add_highlight(page, Mark(mark.page, mark.tool, boxes), pdf.Identity)
+                comment = mark.comment if len(boxes) == len(mark.boxes) else ""
+                add_highlight(page, Mark(mark.page, mark.tool, boxes, comment), pdf.Identity)
 
 
 def file_signature(stats):

@@ -1,5 +1,6 @@
 import json
 
+from localization import translate
 from pdf_document import make_text_edit
 
 
@@ -15,7 +16,7 @@ def proposal_request(question):
     )
 
 
-def parse_proposal(answer, page_number, lines):
+def parse_proposal(answer, page_number, lines, *, language="ja"):
     body = answer.strip()
     if body.startswith("```") and body.endswith("```"):
         body = body.partition("\n")[2].rsplit("```", 1)[0]
@@ -43,6 +44,9 @@ def parse_proposal(answer, page_number, lines):
         line = lines[number - 1]
         if text != line[0]:
             edits.append(make_text_edit(page_number, line, text))
-            preview.append(f"行 {number}\n変更前　{line[0]}\n変更後　{text or '（削除）'}")
+            preview.append(translate(
+                language, "行 {line}\n変更前　{before}\n変更後　{after}",
+                line=number, before=line[0], after=text or translate(language, "（削除）"),
+            ))
     reason = value.get("reason")
     return edits, "\n\n".join(preview), reason[:350] if isinstance(reason, str) else ""
