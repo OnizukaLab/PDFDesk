@@ -4,7 +4,7 @@ Windows 11 x64 用の PDF ビューアー兼エディターです。ドラッグ
 
 ## Windows へのインストール
 
-1. [Releases](https://github.com/OnizukaLab/PDFDesk/releases/latest) を開き、**Assets** の `PDFDesk-Setup-0.1.0-x64.exe` をダウンロードします。非公開リポジトリへのアクセス権が必要です。
+1. [最新版のリリース](https://github.com/OnizukaLab/PDFDesk/releases/latest) を開き、**Assets** の Windows x64 インストーラー（`PDFDesk-Setup-<バージョン>-x64.exe`）をダウンロードします。非公開リポジトリへのアクセス権が必要です。
 2. ダウンロードしたファイルをダブルクリックし、セットアップ画面でインストールを進めます。既定の保存先は `%LOCALAPPDATA%\Programs\PDFDesk` です。管理者権限は不要です。
 3. スタートメニューから **PDFDesk** を開くか、セットアップの最後に **PDFDesk** を起動します。開きたい PDF をウィンドウにドロップできます。
 
@@ -13,7 +13,7 @@ Windows 11 x64 用の PDF ビューアー兼エディターです。ドラッグ
 セットアップは未署名です。ファイルの SHA-256 は Releases の記載と比較できます。
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\PDFDesk-Setup-0.1.0-x64.exe
+Get-FileHash -Algorithm SHA256 .\PDFDesk-Setup-0.1.7-x64.exe
 ```
 
 ## 使い方
@@ -28,6 +28,7 @@ Get-FileHash -Algorithm SHA256 .\PDFDesk-Setup-0.1.0-x64.exe
 | 本文の編集 | **編集モード**で同じ行の中の文字をドラッグし、**選択した文字を変更**を押します。テキスト層がある横書きの PDF が対象です。 |
 | ハイライト | **コメントモード**で黄・緑・青・赤を選び、文字の上をドラッグします。色を残すには保存します。 |
 | コメント | コメントモードでハイライトを右クリックすると、コメントを入力・編集できます。入力欄で `Shift+Enter` を押すと適用します。**コメント一覧** で左ペインを開閉でき、項目を選ぶと該当箇所へ移動します。 |
+| ペインの幅 | コメント一覧や検索結果と PDF の間、または PDF と AI チャットの間の縦の境界線を左右にドラッグします。 |
 | 墨消し | **コメントモード → 墨消し**で範囲を指定し、保存時に確定します。元の PDF を残すには **別名で保存**を選びます。 |
 | 保存・印刷 | `Ctrl+S` で上書き、`Ctrl+Shift+S` で別名保存します。`Ctrl+P` は検索欄やチャット欄からも Windows の印刷画面を開きます。 |
 | 拡大・縮小 | `Ctrl`＋マウスホイール、または下の倍率ボタンを使います。 |

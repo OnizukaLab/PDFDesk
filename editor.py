@@ -34,6 +34,10 @@ INK = "#edf2fb"
 MUTED = "#adbbd0"
 ACCENT = "#60a5fa"
 FONT = ("Yu Gothic UI", 10)
+LEFT_PANE_MIN = 180
+PDF_PANE_MIN = 220
+CHAT_PANE_MIN = 235
+PANE_DIVIDER_WIDTH = 7
 
 
 @dataclass(frozen=True)
@@ -239,15 +243,26 @@ class Editor:
         self.status = tk.Label(bottom, fg=MUTED, bg=PANEL, font=FONT, anchor="e")
         self.status.pack(side="right", fill="x", expand=True)
 
-        body = tk.Frame(self.root, bg=BG)
-        body.pack(fill="both", expand=True)
-        body.grid_columnconfigure(1, weight=1)
-        body.grid_rowconfigure(0, weight=1)
-        self.build_search(body)
-        self.build_comments(body)
-        self.build_chat(body)
-        view = tk.Frame(body, bg=BG)
-        view.grid(row=0, column=1, sticky="nsew")
+        self.panes = tk.Frame(self.root, bg=BG)
+        self.panes.pack(fill="both", expand=True)
+        self.panes.grid_columnconfigure(2, weight=1, minsize=PDF_PANE_MIN)
+        self.panes.grid_rowconfigure(0, weight=1)
+        self.left_width = 260
+        self.chat_width = 290
+        self.pane_resize_start = None
+        self.left_pane = tk.Frame(self.panes, bg=PANEL)
+        self.left_pane.grid_columnconfigure(0, weight=1)
+        self.left_pane.grid_rowconfigure(0, weight=1)
+        self.left_pane.grid_propagate(False)
+        self.build_search(self.left_pane)
+        self.build_comments(self.left_pane)
+        self.build_chat(self.panes)
+        self.chat_panel.pack_propagate(False)
+        self.left_divider = self.build_divider("left")
+        self.chat_divider = self.build_divider("chat")
+        self.panes.bind("<Configure>", self.layout_panes)
+        view = tk.Frame(self.panes, bg=BG)
+        view.grid(row=0, column=2, sticky="nsew")
         view.grid_columnconfigure(0, weight=1)
         view.grid_rowconfigure(0, weight=1)
         self.canvas = tk.Canvas(view, bg=BG, highlightthickness=0)
@@ -331,7 +346,7 @@ class Editor:
 
     def build_search(self, parent):
         self.search_panel = tk.Frame(parent, bg=PANEL, padx=10, pady=12)
-        self.search_panel.grid(row=0, column=0, sticky="ns")
+        self.search_panel.grid(row=0, column=0, sticky="nsew")
         self.search_panel.grid_remove()
         header = tk.Frame(self.search_panel, bg=PANEL)
         header.pack(fill="x")
@@ -369,15 +384,78 @@ class Editor:
     def open_search(self, _event=None):
         if self.document is not None and not self.exporting:
             self.hide_comments()
-            self.search_panel.grid()
+            self.show_left_panel(self.search_panel)
             self.search_entry.focus_set()
             self.search_entry.selection_range(0, "end")
         return "break"
 
     def close_search(self):
-        self.search_panel.grid_remove()
+        if self.search_panel.winfo_manager():
+            self.hide_left_panel(self.search_panel)
         self.canvas.delete("search_hit")
         self.canvas.focus_set()
+
+    def show_left_panel(self, panel):
+        panel.grid()
+        self.left_pane.grid(row=0, column=0, sticky="nsew")
+        self.left_divider.grid(row=0, column=1, sticky="ns")
+        self.layout_panes()
+
+    def hide_left_panel(self, panel):
+        panel.grid_remove()
+        self.left_pane.grid_remove()
+        self.left_divider.grid_remove()
+        self.layout_panes()
+
+    def build_divider(self, side):
+        divider = tk.Frame(self.panes, bg=BORDER, width=PANE_DIVIDER_WIDTH, cursor="sb_h_double_arrow")
+        divider.bind("<Button-1>", lambda event: self.start_pane_resize(event, side))
+        divider.bind("<B1-Motion>", lambda event: self.resize_pane(event, side))
+        divider.bind("<ButtonRelease-1>", self.end_pane_resize)
+        return divider
+
+    def start_pane_resize(self, event, side):
+        if self.left_pane.winfo_manager():
+            self.left_width = self.left_pane.winfo_width()
+        if self.chat_panel.winfo_manager():
+            self.chat_width = self.chat_panel.winfo_width()
+        self.pane_resize_start = event.x_root, self.left_width if side == "left" else self.chat_width
+
+    def resize_pane(self, event, side):
+        if self.pane_resize_start is None:
+            return
+        start_x, width = self.pane_resize_start
+        delta = event.x_root - start_x
+        available = self.pane_space()
+        if side == "left":
+            other = self.chat_width if self.chat_panel.winfo_manager() else 0
+            self.left_width = max(LEFT_PANE_MIN, min(width + delta, available - other))
+        else:
+            other = self.left_width if self.left_pane.winfo_manager() else 0
+            self.chat_width = max(CHAT_PANE_MIN, min(width - delta, available - other))
+        self.layout_panes()
+
+    def end_pane_resize(self, _event):
+        self.pane_resize_start = None
+
+    def pane_space(self):
+        divider_count = bool(self.left_pane.winfo_manager()) + bool(self.chat_panel.winfo_manager())
+        return self.panes.winfo_width() - PDF_PANE_MIN - divider_count * PANE_DIVIDER_WIDTH
+
+    def layout_panes(self, _event=None):
+        left_open = bool(self.left_pane.winfo_manager())
+        chat_open = bool(self.chat_panel.winfo_manager())
+        left_min = LEFT_PANE_MIN if left_open else 0
+        chat_min = CHAT_PANE_MIN if chat_open else 0
+        left_extra = max(0, self.left_width - left_min) if left_open else 0
+        chat_extra = max(0, self.chat_width - chat_min) if chat_open else 0
+        requested = left_extra + chat_extra
+        if requested:
+            scale = min(1, max(0, self.pane_space() - left_min - chat_min) / requested)
+            left_extra = int(left_extra * scale)
+            chat_extra = int(chat_extra * scale)
+        self.panes.grid_columnconfigure(0, minsize=left_min + left_extra)
+        self.panes.grid_columnconfigure(4, minsize=chat_min + chat_extra)
 
     def escape(self, _event):
         if self.chat_panel.winfo_ismapped() and str(self.root.focus_get()).startswith(str(self.chat_panel)):
@@ -428,7 +506,7 @@ class Editor:
     def next_hit(self, direction):
         if self.search_hits and not self.exporting:
             self.hide_comments()
-            self.search_panel.grid()
+            self.show_left_panel(self.search_panel)
             origin = self.search_index if self.search_index >= 0 else (-1 if direction == 1 else 0)
             self.jump_to_hit((origin + direction) % len(self.search_hits))
         return "break"
@@ -460,7 +538,7 @@ class Editor:
 
     def build_comments(self, parent):
         self.comments_panel = tk.Frame(parent, bg=PANEL, padx=10, pady=12)
-        self.comments_panel.grid(row=0, column=0, sticky="ns")
+        self.comments_panel.grid(row=0, column=0, sticky="nsew")
         self.comments_panel.grid_remove()
         header = tk.Frame(self.comments_panel, bg=PANEL)
         header.pack(fill="x")
@@ -497,7 +575,7 @@ class Editor:
             self.hide_comments()
         elif self.document is not None and not self.exporting:
             self.close_search()
-            self.comments_panel.grid()
+            self.show_left_panel(self.comments_panel)
             self.comments_button.configure(bg="#334967")
             self.refresh_comments()
 
@@ -506,7 +584,7 @@ class Editor:
             return
         if str(self.root.focus_get()).startswith(str(self.comments_panel)):
             self.canvas.focus_set()
-        self.comments_panel.grid_remove()
+        self.hide_left_panel(self.comments_panel)
         self.comments_button.configure(bg=PANEL)
 
     def refresh_comments(self):
@@ -652,8 +730,6 @@ class Editor:
 
     def build_chat(self, parent):
         self.chat_panel = tk.Frame(parent, bg=PANEL, padx=10, pady=12)
-        self.chat_panel.grid(row=0, column=2, sticky="ns")
-        self.chat_panel.grid_remove()
         header = tk.Frame(self.chat_panel, bg=PANEL)
         header.pack(fill="x")
         title = tk.Label(header, bg=PANEL, fg=INK, font=("Yu Gothic UI", 11, "bold"))
@@ -671,6 +747,7 @@ class Editor:
         self.chat_status = tk.Label(self.chat_panel, bg=PANEL, fg=MUTED, font=FONT,
                                     justify="left", wraplength=270)
         self.chat_status.pack(fill="x", pady=(4, 6))
+        self.chat_panel.bind("<Configure>", self.resize_chat_status)
         chat_body = tk.Frame(self.chat_panel, bg=BG)
         chat_body.pack(fill="both", expand=True)
         self.transcript_frame = tk.Frame(chat_body, bg=BG)
@@ -748,15 +825,21 @@ class Editor:
             self.set_status(self.chat_status, "チェックがオンなら表示ページの本文も送ります。Shift+Enter で送信。")
 
     def toggle_chat(self):
-        if self.chat_panel.winfo_ismapped():
+        if self.chat_panel.winfo_manager():
             self.chat_panel.grid_remove()
+            self.chat_divider.grid_remove()
             self.canvas.focus_set()
         else:
             self.claude = self.claude or locate_claude()
             self.codex = self.codex or locate_codex()
             self.set_chat_ready()
-            self.chat_panel.grid()
+            self.chat_panel.grid(row=0, column=4, sticky="nsew")
+            self.chat_divider.grid(row=0, column=3, sticky="ns")
             self.chat_input.focus_set()
+        self.layout_panes()
+
+    def resize_chat_status(self, event):
+        self.chat_status.configure(wraplength=max(1, event.width - 20))
 
     def choose_chat_executable(self):
         service = self.chat_service
