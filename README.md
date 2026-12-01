@@ -4,7 +4,7 @@ Windows 11 x64 用の PDF ビューアー兼エディターです。ドラッグ
 
 ## Windows へのインストール
 
-1. [最新版のリリース](https://github.com/OnizukaLab/PDFDesk/releases/latest) を開き、**Assets** の Windows x64 インストーラー（`PDFDesk-Setup-<バージョン>-x64.exe`）をダウンロードします。非公開リポジトリへのアクセス権が必要です。
+1. [最新版のリリース](https://github.com/OnizukaLab/PDFDesk/releases/latest) を開き、**Assets** の Windows x64 インストーラー（`PDFDesk-Setup-<バージョン>-x64.exe`）をダウンロードします。
 2. ダウンロードしたファイルをダブルクリックし、セットアップ画面でインストールを進めます。既定の保存先は `%LOCALAPPDATA%\Programs\PDFDesk` です。管理者権限は不要です。
 3. スタートメニューから **PDFDesk** を開くか、セットアップの最後に **PDFDesk** を起動します。開きたい PDF をウィンドウにドロップできます。
 
