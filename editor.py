@@ -24,7 +24,8 @@ from pdf_document import (
     HIGHLIGHTS, HighlightComment, HighlightDeletion, HighlightNote, LinkEdit, Mark, TextEditBatch,
     apply_document_edits, editable_lines, export_pdf, file_signature, group_marks, highlight_boxes, highlight_notes, is_web_url,
     make_text_edit, open_document, page_links, page_text_for_chat, preview_highlights,
-    search_document, select_page_text, selected_text_line, text_in_highlight, text_line_at, word_highlight_at,
+    search_document, select_page_text, selected_text_line, selection_lines, text_in_highlight, text_line_at,
+    word_highlight_at,
 )
 from version import APP_VERSION
 
@@ -67,6 +68,7 @@ class Editor:
         self.zoom = None
         self.fit_page_mode = False
         self.drag = None
+        self.drag_text_lines = None
         self.pointer_start = None
         self.selected_highlight = None
         self.comment_notes = []
@@ -840,9 +842,8 @@ class Editor:
             name: self.button(providers, name, lambda name=name: self.select_chat_service(name))
             for name in ("Codex", "Claude Code")
         }
-        self.chat_status = tk.Label(self.chat_panel, bg=PANEL, fg=MUTED, font=FONT,
-                                    justify="left", wraplength=270)
-        self.chat_status.pack(fill="x", pady=(4, 6))
+        composer = tk.Frame(self.chat_panel, bg=PANEL)
+        composer.pack(side="bottom", fill="x")
         self.chat_panel.bind("<Configure>", self.resize_chat_status)
         chat_body = tk.Frame(self.chat_panel, bg=BG)
         chat_body.pack(fill="both", expand=True)
@@ -860,7 +861,7 @@ class Editor:
         self.transcript.tag_bind("repost", "<Enter>", lambda _event: self.transcript.configure(cursor="hand2"))
         self.transcript.tag_bind("repost", "<Leave>", lambda _event: self.transcript.configure(cursor="xterm"))
         scrollbar.configure(command=self.transcript.yview)
-        self.chat_input = tk.Text(self.chat_panel, bg=BG, fg=INK, insertbackground=INK,
+        self.chat_input = tk.Text(composer, bg=BG, fg=INK, insertbackground=INK,
                                   font=FONT, width=31, height=4, padx=7, pady=5,
                                   wrap="word", relief="flat", undo=True)
         self.chat_input.pack(fill="x", pady=(8, 3))
@@ -869,13 +870,16 @@ class Editor:
         self.bind_input_undo(self.chat_input)
         self.attach_page = {"Codex": tk.BooleanVar(value=True), "Claude Code": tk.BooleanVar(value=True)}
         self.attach_button = tk.Checkbutton(
-            self.chat_panel,
+            composer,
             variable=self.attach_page[self.chat_service],
             bg=PANEL, fg=INK, activebackground=PANEL, activeforeground=INK, selectcolor=BG,
             font=FONT, anchor="w",
         )
         self.localized(self.attach_button, "表示ページのテキストを添付").pack(fill="x")
-        self.chat_actions = tk.Frame(self.chat_panel, bg=PANEL)
+        self.chat_status = tk.Label(composer, bg=PANEL, fg=MUTED, font=FONT,
+                                    anchor="w", justify="left", wraplength=270)
+        self.chat_status.pack(fill="x", pady=(3, 5))
+        self.chat_actions = tk.Frame(composer, bg=PANEL)
         self.chat_actions.pack(fill="x", pady=(3, 0))
         self.chat_send = self.button(self.chat_actions, "送信", self.chat_action)
         self.chat_edit = self.button(self.chat_actions, "編集案を作る", lambda: self.send_chat(editing=True))
@@ -1520,6 +1524,12 @@ class Editor:
             self.drag = "pan"
         elif self.tool != "編集":
             self.drag = self.point_at(event)
+            if self.tool == "テキスト選択" and self.drag is not None:
+                self.drag_text_lines = selection_lines(self.document[self.index])
+                if self.text_selection is not None:
+                    self.text_selection = None
+                    self.paint_marks()
+                    self.update_controls()
 
     def double_click_page(self, event):
         if self.mode == "編集":
@@ -1615,17 +1625,26 @@ class Editor:
             self.canvas.scan_dragto(event.x, event.y, gain=1)
             return
         x, y = self.point_at(event, clamp=True)
-        coordinates = (*self.to_canvas(*self.drag), *self.to_canvas(x, y))
         self.canvas.delete("drag")
+        if self.tool == "テキスト選択":
+            _, boxes = select_page_text(self.document[self.index], self.drag, (x, y), self.marks,
+                                        text_start_only=True, lines=self.drag_text_lines)
+            for x0, y0, x1, y1 in boxes:
+                self.canvas.create_rectangle(*self.to_canvas(x0, y0), *self.to_canvas(x1, y1),
+                                             fill=ACCENT, outline="", stipple="gray25", tags="drag")
+            return
+        coordinates = (*self.to_canvas(*self.drag), *self.to_canvas(x, y))
         self.canvas.create_rectangle(*coordinates, outline=ACCENT, dash=(3, 2), width=2, tags="drag")
 
     def cancel_drag(self):
         self.drag = None
+        self.drag_text_lines = None
         self.pointer_start = None
         self.canvas.delete("drag")
 
     def end_drag(self, event):
         start = self.drag
+        lines = self.drag_text_lines
         pointer_start = self.pointer_start
         self.cancel_drag()
         if (pointer_start is not None and self.mode == "コメント"
@@ -1642,7 +1661,7 @@ class Editor:
             self.text_selection = None
             if math.dist(start, (x, y)) * self.render_scale >= 3:
                 page = self.document[self.index]
-                text, boxes = select_page_text(page, start, (x, y), self.marks)
+                text, boxes = select_page_text(page, start, (x, y), self.marks, text_start_only=True, lines=lines)
                 if text:
                     self.text_selection = self.index, text, boxes, (start, (x, y))
                     suffix = "「選択した文字を変更」で置換" if self.mode == "編集" else "Ctrl+C でコピー"

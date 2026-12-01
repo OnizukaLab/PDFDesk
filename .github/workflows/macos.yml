@@ -1,4 +1,4 @@
-name: macOS installers for 0.1.12
+name: Windows and macOS installers for 0.1.12
 
 on:
   push:
@@ -9,6 +9,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: pdfdesk-release-0.1.12
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -40,8 +44,40 @@ jobs:
           path: dist/PDFDesk-0.1.12-macOS-${{ matrix.architecture }}.dmg
           if-no-files-found: error
 
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: x64
+      - name: Build and test the Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $compiler = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+          if (-not $compiler) {
+            $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          }
+          & .\build.ps1 -Version '0.1.12' -InnoCompiler $compiler
+          $binary = (Resolve-Path -LiteralPath 'build\app\PDFDesk.exe').Path
+          $test = Start-Process -FilePath $binary -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru
+          if (-not $test.WaitForExit(60000) -or $test.ExitCode -ne 0) {
+            throw 'The Windows startup test failed.'
+          }
+          Get-FileHash -LiteralPath 'dist\PDFDesk-Setup-0.1.12-x64.exe'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows-x64
+          path: dist/PDFDesk-Setup-0.1.12-x64.exe
+          if-no-files-found: error
+
   publish:
-    needs: build
+    needs: [build, windows]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
@@ -52,19 +88,68 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: macOS-*
           path: installers
           merge-multiple: true
-      - name: Attach to the existing release
+      - name: Back up the current assets
         shell: bash
         run: |
           set -euo pipefail
           tag=v0.1.12
           test "$(gh release view "$tag" --json tagName,isDraft,isPrerelease --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')" = "$tag"
-          for architecture in arm64 x86_64; do
-            name="PDFDesk-0.1.12-macOS-$architecture.dmg"
+          gh release download "$tag" --dir previous-assets \
+            --pattern 'PDFDesk-Setup-0.1.12-x64.exe' \
+            --pattern 'PDFDesk-0.1.12-macOS-*.dmg'
+          gh release view "$tag" --json body --jq .body > previous-assets/release-notes.md
+      - uses: actions/upload-artifact@v4
+        with:
+          name: previous-0.1.12-release
+          path: previous-assets/
+          retention-days: 14
+          if-no-files-found: error
+      - name: Refresh the 0.1.12 release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.1.12
+          files=(
+            PDFDesk-Setup-0.1.12-x64.exe
+            PDFDesk-0.1.12-macOS-arm64.dmg
+            PDFDesk-0.1.12-macOS-x86_64.dmg
+          )
+          for name in "${files[@]}"; do
             test -s "installers/$name"
-            if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
-              gh release upload "$tag" "installers/$name"
-            fi
+            test -s "previous-assets/$name"
           done
+          replaced=()
+          restore_on_failure() {
+            for name in "${replaced[@]}"; do
+              gh release upload "$tag" "previous-assets/$name" --clobber || true
+            done
+            gh release edit "$tag" --notes-file previous-assets/release-notes.md || true
+          }
+          trap restore_on_failure ERR
+          for name in "${files[@]}"; do
+            replaced+=("$name")
+            gh release upload "$tag" "installers/$name" --clobber
+            expected="sha256:$(sha256sum "installers/$name" | cut -d' ' -f1)"
+            digest="$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq ".assets[] | select(.name == \"$name\") | .digest")"
+            test "$digest" = "$expected"
+          done
+          sed -e '/^## 0\.1\.12 更新/,$d' -e '/^\*\*インストーラーの SHA-256\*\*/,$d' \
+            previous-assets/release-notes.md > release-notes.md
+          {
+            echo '## 0.1.12 更新'
+            echo
+            echo '- AIチャットの添付・送信の案内を、入力欄の下に移動しました。'
+            echo '- ハイライトのコピーと、検索欄・チャット入力欄の取り消しを修正しました。'
+            echo '- テキスト選択はドラッグ中から文字の位置に沿って表示されます。'
+            echo
+            printf 'ビルド元の[コミット %s](https://github.com/%s/commit/%s)\n\n' "${GITHUB_SHA:0:7}" "$GH_REPO" "$GITHUB_SHA"
+            echo '**インストーラーの SHA-256**'
+            echo
+            echo '~~~text'
+            (cd installers && sha256sum "${files[@]}")
+            echo '~~~'
+          } >> release-notes.md
+          gh release edit "$tag" --notes-file release-notes.md
+          trap - ERR

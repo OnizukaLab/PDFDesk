@@ -242,7 +242,7 @@ def extract_text(page, masks, *, clip=None):
     return "\n".join(lines)
 
 
-def drag_text_range(page, start, end):
+def selection_lines(page):
     transform = page.rotation_matrix
     lines = []
     for line in page_lines(page, raw=True):
@@ -250,6 +250,12 @@ def drag_text_range(page, start, end):
                  for span in line["spans"] for char in span["chars"]]
         if chars:
             lines.append((pdf.Rect(line["bbox"]) * transform, chars, line))
+    return lines
+
+
+def drag_text_range(page, start, end, *, lines=None):
+    if lines is None:
+        lines = selection_lines(page)
     if not lines:
         return None
 
@@ -299,13 +305,15 @@ def word_highlight_at(page, point, marks):
     return (tuple(bounds),) if not bounds.is_empty else ()
 
 
-def select_page_text(page, start, end, marks, *, text_start_only=False):
-    dragged = drag_text_range(page, start, end)
+def select_page_text(page, start, end, marks, *, text_start_only=False, lines=None):
+    dragged = drag_text_range(page, start, end, lines=lines)
     if dragged is None:
         return "", ()
     lines, (first, start_char), (last, end_char) = dragged
-    if text_start_only and not any(pdf.Point(*start) in bounds for bounds, _, _ in lines):
-        return "", ()
+    if text_start_only:
+        point = pdf.Point(start)
+        if not any(point in box for bounds, glyphs, _ in lines if point in bounds for _, box in glyphs):
+            return "", ()
     masks = [pdf.Rect(box) for mark in marks if mark.page == page.number and mark.tool == "墨消し"
              for box in mark.boxes]
     result = []
