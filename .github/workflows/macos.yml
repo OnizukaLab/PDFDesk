@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - .github/workflows/macos.yml
+      - installer.iss
   workflow_dispatch:
 
 permissions:
@@ -15,7 +16,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      windows-only: ${{ steps.scope.outputs.windows-only }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          windows_only=false
+          if [[ "$GITHUB_EVENT_NAME" == push ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "$BEFORE" HEAD)"
+            if grep -Fxq 'installer.iss' <<< "$changed" &&
+               ! grep -Evq '^(installer\.iss|README\.md|\.github/workflows/macos\.yml)$' <<< "$changed"; then
+              windows_only=true
+            fi
+          fi
+          echo "windows-only=$windows_only" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
+    if: needs.plan.outputs.windows-only != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -77,14 +105,15 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [build, windows]
-    if: github.ref == 'refs/heads/main'
+    needs: [plan, build, windows]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.windows.result == 'success' && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.plan.outputs.windows-only == 'true')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
+      WINDOWS_ONLY: ${{ needs.plan.outputs.windows-only }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -116,7 +145,13 @@ jobs:
             PDFDesk-0.1.12-macOS-arm64.dmg
             PDFDesk-0.1.12-macOS-x86_64.dmg
           )
-          for name in "${files[@]}"; do
+          updates=("${files[@]}")
+          if [[ "$WINDOWS_ONLY" == true ]]; then
+            updates=("${files[0]}")
+            mac_source="$(sed -nE '/^(macOS 版の)?ビルド元の\[コミット / { s/^(macOS 版の)?/macOS 版の/; p; q; }' previous-assets/release-notes.md)"
+            test -n "$mac_source"
+          fi
+          for name in "${updates[@]}"; do
             test -s "installers/$name"
             test -s "previous-assets/$name"
           done
@@ -128,7 +163,7 @@ jobs:
             gh release edit "$tag" --notes-file previous-assets/release-notes.md || true
           }
           trap restore_on_failure ERR
-          for name in "${files[@]}"; do
+          for name in "${updates[@]}"; do
             replaced+=("$name")
             gh release upload "$tag" "installers/$name" --clobber
             expected="sha256:$(sha256sum "installers/$name" | cut -d' ' -f1)"
@@ -140,17 +175,30 @@ jobs:
           {
             echo '## 0.1.12 更新'
             echo
+            echo '- Windows のセットアップで PDFDesk を PDF の「プログラムから開く」に登録します。完了画面から Windows の既定アプリの設定も開けます。'
             echo '- AIチャットのプルダウンで ChatGPT と Claude を切り替えられます。'
             echo '- ハイライトの右クリックメニューから「LLMに用語を質問」を選べます。'
             echo '- AIチャットの添付・送信の案内を、入力欄の下に移動しました。'
             echo '- ハイライトのコピーと、検索欄・チャット入力欄の取り消しを修正しました。'
             echo '- テキスト選択はドラッグ中から文字の位置に沿って表示されます。'
             echo
+            if [[ "$WINDOWS_ONLY" == true ]]; then
+              printf 'Windows 版の'
+            fi
             printf 'ビルド元の[コミット %s](https://github.com/%s/commit/%s)\n\n' "${GITHUB_SHA:0:7}" "$GH_REPO" "$GITHUB_SHA"
+            if [[ "$WINDOWS_ONLY" == true ]]; then
+              printf '%s\n\n' "$mac_source"
+            fi
             echo '**インストーラーの SHA-256**'
             echo
             echo '~~~text'
-            (cd installers && sha256sum "${files[@]}")
+            for name in "${files[@]}"; do
+              if [[ -f "installers/$name" ]]; then
+                (cd installers && sha256sum "$name")
+              else
+                (cd previous-assets && sha256sum "$name")
+              fi
+            done
             echo '~~~'
           } >> release-notes.md
           gh release edit "$tag" --notes-file release-notes.md
