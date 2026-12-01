@@ -46,6 +46,7 @@ LEFT_PANE_MIN = 180
 PDF_PANE_MIN = 220
 CHAT_PANE_MIN = 235
 PANE_DIVIDER_WIDTH = 7
+CHAT_SERVICES = {"Codex": "ChatGPT", "Claude Code": "Claude"}
 
 
 class Editor:
@@ -720,7 +721,7 @@ class Editor:
         menu = self.selection_menu
         menu.delete(0, "end")
         menu.add_command(
-            label=self.tr("{service} に用語を質問", service=self.chat_service),
+            label=self.tr("LLMに用語を質問"),
             command=lambda: self.ask_about_selection(excerpt), state="normal" if excerpt else "disabled",
         )
         if note is not None and self.mode == "コメント":
@@ -836,12 +837,19 @@ class Editor:
         close.pack_configure(side="right")
         self.chat_picker = self.button(header, "実行ファイル…", self.choose_chat_executable)
         self.chat_picker.pack_configure(side="right")
-        providers = tk.Frame(self.chat_panel, bg=PANEL)
-        providers.pack(fill="x", pady=(6, 0))
-        self.chat_providers = {
-            name: self.button(providers, name, lambda name=name: self.select_chat_service(name))
-            for name in ("Codex", "Claude Code")
-        }
+        self.chat_service_choice = tk.StringVar(master=self.root, value=self.chat_service)
+        self.chat_service_button = tk.Menubutton(
+            self.chat_panel, text=f"{CHAT_SERVICES[self.chat_service]} ▾", font=FONT, fg=INK, bg=PANEL,
+            activebackground=BORDER, activeforeground=INK, padx=10, pady=5,
+        )
+        self.chat_service_button.pack(anchor="w", pady=(6, 0))
+        self.chat_service_menu = tk.Menu(self.chat_service_button, tearoff=False)
+        for service, label in CHAT_SERVICES.items():
+            self.chat_service_menu.add_radiobutton(
+                label=label, value=service, variable=self.chat_service_choice,
+                command=lambda service=service: self.select_chat_service(service),
+            )
+        self.chat_service_button.configure(menu=self.chat_service_menu)
         composer = tk.Frame(self.chat_panel, bg=PANEL)
         composer.pack(side="bottom", fill="x")
         self.chat_panel.bind("<Configure>", self.resize_chat_status)
@@ -868,7 +876,7 @@ class Editor:
         self.chat_input.bind("<Control-Return>", self.chat_action)
         self.chat_input.bind("<Shift-Return>", self.chat_action)
         self.bind_input_undo(self.chat_input)
-        self.attach_page = {"Codex": tk.BooleanVar(value=True), "Claude Code": tk.BooleanVar(value=True)}
+        self.attach_page = {service: tk.BooleanVar(master=self.root, value=True) for service in CHAT_SERVICES}
         self.attach_button = tk.Checkbutton(
             composer,
             variable=self.attach_page[self.chat_service],
@@ -890,6 +898,8 @@ class Editor:
         if name == self.chat_service:
             return
         self.chat_service = name
+        self.chat_service_choice.set(name)
+        self.chat_service_button.configure(text=f"{CHAT_SERVICES[name]} ▾")
         self.refresh_transcript(follow_end=True)
         self.set_chat_ready()
 
@@ -905,8 +915,6 @@ class Editor:
             self.transcript.yview_moveto(first)
 
     def set_chat_ready(self):
-        for name, button in self.chat_providers.items():
-            button.configure(bg="#334967" if name == self.chat_service else PANEL)
         service = self.chat_service
         is_codex = service == "Codex"
         executable = self.codex if is_codex else self.claude

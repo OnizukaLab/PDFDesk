@@ -60,7 +60,7 @@ TRANSLATIONS = {
     "ハイライトを追加しました · 右クリックで操作を選択": (
         "Highlight added · Right-click for actions", "已添加高亮 · 右键点击选择操作",
     ),
-    "{service} に用語を質問": ("Ask {service} about this term", "向 {service} 查询术语"),
+    "LLMに用語を質問": ("Ask the LLM about this term", "向大语言模型查询术语"),
     "PDFで選んだ語句「{text}」の意味と使われ方を説明してください。": (
         "Explain the meaning and usage of this term or phrase selected in the PDF: “{text}”",
         "请解释从 PDF 选取的词语“{text}”的含义和用法。",
