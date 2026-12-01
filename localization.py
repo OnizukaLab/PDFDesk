@@ -15,6 +15,11 @@ TRANSLATIONS = {
     "保存": ("Save", "保存"),
     "別名で保存": ("Save As", "另存为"),
     "AI チャット": ("AI Chat", "AI 聊天"),
+    "対話履歴を保存できませんでした。": ("Could not save the chat history.", "无法保存对话记录。"),
+    "対話履歴を読み込めませんでした。": ("Could not load the chat history.", "无法读取对话记录。"),
+    "墨消し後の PDF では新しい対話履歴を開始します。": (
+        "The redacted PDF will start a new chat history.", "涂黑后的 PDF 将开始新的对话记录。",
+    ),
     "ヘルプ ▾": ("Help ▾", "帮助 ▾"),
     "ショートカット一覧": ("Keyboard Shortcuts", "键盘快捷键"),
     "ショートカット一覧…": ("Keyboard Shortcuts…", "键盘快捷键…"),

@@ -1,9 +1,10 @@
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import replace
 import math
 from multiprocessing import freeze_support
 import os
 from pathlib import Path
+import sqlite3
 import sys
 from threading import Event
 import tkinter as tk
@@ -14,6 +15,7 @@ from PIL import Image, ImageTk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from ai_edits import parse_proposal, proposal_request
+from chat_history import ChatEntry, ChatPost, ChatSession, document_key, load_chat_session, save_chat_session
 from claude_code import CLAUDE_SUFFIXES, ask_claude, locate_claude
 from codex_code import ask_codex, locate_codex
 from localization import LANGUAGES, load_language, save_language, translate
@@ -38,17 +40,6 @@ LEFT_PANE_MIN = 180
 PDF_PANE_MIN = 220
 CHAT_PANE_MIN = 235
 PANE_DIVIDER_WIDTH = 7
-
-
-@dataclass(frozen=True)
-class ChatPost:
-    speaker: str
-    text: str
-    # None is an assistant or status post. For user posts, retain which
-    # send action should be used if the user edits and reposts it.
-    editing: bool | None = None
-    reposted: bool = False
-    attached_page: int | None = None
 
 
 class Editor:
@@ -89,8 +80,8 @@ class Editor:
         self.claude = locate_claude()
         self.codex = locate_codex()
         self.chat_service = "Codex"
-        self.chat_history = {"Codex": [], "Claude Code": []}
-        self.chat_messages = {"Codex": [], "Claude Code": []}
+        self.chat_session = ChatSession()
+        self.running_chat_session = None
         self.running_service = None
         self.chat_cancel = None
         self.resize_job = None
@@ -797,8 +788,9 @@ class Editor:
         self.transcript.configure(state="normal")
         self.transcript.delete("1.0", "end")
         self.transcript.configure(state="disabled")
-        for index, post in enumerate(self.chat_messages[self.chat_service]):
-            self.display_chat(index, post)
+        for index, entry in enumerate(self.chat_session.entries):
+            if entry.service == self.chat_service:
+                self.display_chat(index, entry.post)
         if not follow_end:
             self.transcript.yview_moveto(first)
 
@@ -865,12 +857,40 @@ class Editor:
             self.claude = file.resolve()
         self.set_chat_ready()
 
-    def append_chat(self, service, speaker, contents, *, editing=None, reposted=False, attached_page=None):
-        posts = self.chat_messages[service]
+    def append_chat(self, session, service, speaker, contents, *,
+                    editing=None, reposted=False, attached_page=None, question=None):
         post = ChatPost(speaker, contents, editing, reposted, attached_page)
-        posts.append(post)
-        if service == self.chat_service:
-            self.display_chat(len(posts) - 1, post)
+        session.entries.append(ChatEntry(service, post, question))
+        if session is self.chat_session and service == self.chat_service:
+            self.display_chat(len(session.entries) - 1, post)
+        self.persist_chat(session)
+
+    def persist_chat(self, session, *, destination=None, closing=False):
+        try:
+            save_chat_session(session, destination=destination)
+        except (OSError, sqlite3.Error):
+            if destination is not None and destination != session.key:
+                session.key = destination
+                session.saved_count = 0
+            if closing:
+                self.notify(messagebox.showwarning, "AI チャット", "対話履歴を保存できませんでした。")
+            else:
+                self.set_status(self.status, "対話履歴を保存できませんでした。")
+
+    def restore_chat(self, key, *, redacted=False):
+        if not redacted and self.chat_session.key == key:
+            return
+        if redacted:
+            self.chat_session = ChatSession(key)
+        elif self.running_chat_session is not None and self.running_chat_session.key == key:
+            self.chat_session = self.running_chat_session
+        else:
+            try:
+                self.chat_session = load_chat_session(key)
+            except (OSError, sqlite3.Error, TypeError, ValueError):
+                self.chat_session = ChatSession(key)
+                self.notify(messagebox.showwarning, "AI チャット", "対話履歴を読み込めませんでした。")
+        self.refresh_transcript(follow_end=True)
 
     def display_chat(self, index, post):
         self.transcript.configure(state="normal")
@@ -893,7 +913,7 @@ class Editor:
         for tag in tags:
             if tag.startswith("repost:"):
                 index = int(tag.partition(":")[2])
-                self.edit_chat_post(self.chat_messages[self.chat_service][index])
+                self.edit_chat_post(self.chat_session.entries[index].post)
                 return "break"
 
     def edit_chat_post(self, post):
@@ -1001,16 +1021,18 @@ class Editor:
                 {"line": number, "text": line[0]} for number, line in enumerate(proposal[3], start=1)
             ]}
             model_question = proposal_request(question)
-        self.append_chat(service, "あなた", question, editing=editing, reposted=reposted,
+        session = self.chat_session
+        self.append_chat(session, service, "あなた", question, editing=editing, reposted=reposted,
                          attached_page=context["page"] if context else None)
         if not reposted:
             self.chat_input.delete("1.0", "end")
-        history = self.chat_history[service][:]
+        history = session.recent_history(service)
         self.chat_cancel = Event()
         self.running_service = service
+        self.running_chat_session = session
         self.set_chat_ready()
         future = self.chat_executor.submit(ask, executable, model_question, history, context, self.chat_cancel)
-        self.root.after(100, self.finish_chat, future, service, question, proposal)
+        self.root.after(100, self.finish_chat, future, session, service, question, proposal)
         return True
 
     def prepare_edit_proposal(self):
@@ -1034,29 +1056,26 @@ class Editor:
         if self.chat_cancel is not None:
             self.chat_cancel.set()
 
-    def finish_chat(self, future, service, question, proposal):
+    def finish_chat(self, future, session, service, question, proposal):
         if not future.done():
-            self.root.after(100, self.finish_chat, future, service, question, proposal)
+            self.root.after(100, self.finish_chat, future, session, service, question, proposal)
             return
         self.chat_cancel = None
         self.running_service = None
+        self.running_chat_session = None
         self.set_chat_ready()
         try:
             answer = future.result()
         except (OSError, RuntimeError) as error:
-            self.append_chat(service, "接続エラー", self.tr(str(error)))
+            self.append_chat(session, service, "接続エラー", self.tr(str(error)))
         else:
             if answer is None:
-                if self.chat_service == service:
+                if self.chat_session is session and self.chat_service == service:
                     self.set_status(self.chat_status, "応答を停止しました。")
                 return
             if proposal is not None:
                 answer = self.review_edit_proposal(service, answer, proposal)
-            self.append_chat(service, service, answer)
-            self.chat_history[service].extend([
-                {"role": "user", "text": question}, {"role": "assistant", "text": answer[:8000]},
-            ])
-            self.chat_history[service] = self.chat_history[service][-4:]
+            self.append_chat(session, service, service, answer, question=question)
 
     def review_edit_proposal(self, service, answer, proposal):
         if self.mode != "編集":
@@ -1259,6 +1278,7 @@ class Editor:
             self.document.close()
         self.document, self.data, self.password, self.path = document, data, password, path
         self.signature = signature
+        self.restore_chat(document_key(path, data))
         self.index = 0
         self.marks = []
         self.selected_highlight = None
@@ -1671,6 +1691,8 @@ class Editor:
                 + self.tr("保存先では文字検索、リンク、フォームが使えなくなります。")
                 + "\n" + self.tr("保存済みの注釈と、墨消し範囲に重なるハイライトのコメントは引き継がれません。")
             )
+            if self.chat_session.entries:
+                details += "\n" + self.tr("墨消し後の PDF では新しい対話履歴を開始します。")
             if overwrite:
                 details += "\n\n" + self.tr("現在開いている PDF を上書きします。確定後は元に戻せません。")
             if self.document.needs_pass or self.password:
@@ -1704,6 +1726,13 @@ class Editor:
             self.notify(messagebox.showerror, "保存できませんでした", str(error))
         else:
             if close_after:
+                if not redacted and self.chat_session.entries:
+                    try:
+                        key = document_key(destination, destination.read_bytes())
+                    except OSError:
+                        self.notify(messagebox.showwarning, "AI チャット", "対話履歴を保存できませんでした。")
+                    else:
+                        self.persist_chat(self.chat_session, destination=key, closing=True)
                 self.destroy_window()
                 return
             self.set_status(self.status, "保存しました · {name}", name=destination.name)
@@ -1722,6 +1751,11 @@ class Editor:
                 self.document.close()
                 self.document, self.data, self.password = document, data, password
                 self.path, self.signature = destination, signature
+                key = document_key(destination, data)
+                if redacted:
+                    self.restore_chat(key, redacted=True)
+                else:
+                    self.persist_chat(self.chat_session, destination=key)
                 self.marks.clear()
                 self.selected_highlight = None
                 self.text_selection = None
