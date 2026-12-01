@@ -26,8 +26,12 @@ from pdf_document import (
     make_text_edit, open_document, page_links, page_text_for_chat, preview_highlights,
     search_document, select_page_text, selected_text_line, text_in_highlight, text_line_at, word_highlight_at,
 )
-from windows_print import print_pdf
 from version import APP_VERSION
+
+if sys.platform == "darwin":
+    from macos_print import print_pdf
+else:
+    from windows_print import print_pdf
 
 
 BG = "#111827"
@@ -272,6 +276,9 @@ class Editor:
         self.canvas.bind("<Control-ButtonRelease-1>", self.open_page_link)
         self.canvas.bind("<Double-Button-1>", self.double_click_page)
         self.canvas.bind("<ButtonRelease-3>", self.right_click_highlight)
+        if sys.platform == "darwin":
+            self.canvas.bind("<ButtonRelease-2>", self.right_click_highlight)
+            self.canvas.bind("<Command-c>", self.copy_selection)
         self.selection_menu = tk.Menu(self.canvas, tearoff=False)
         self.canvas.bind("<MouseWheel>", self.scroll)
         self.canvas.bind("<Control-c>", self.copy_selection)
@@ -285,9 +292,19 @@ class Editor:
         self.root.bind("<Control-o>", lambda _e: self.pick_file())
         self.root.bind("<Control-s>", lambda _e: self.save())
         self.root.bind("<Control-Shift-S>", lambda _e: self.save_as())
+        if sys.platform == "darwin":
+            self.root.bind("<Command-o>", lambda _e: self.pick_file())
+            self.root.bind("<Command-s>", lambda _e: self.save())
+            self.root.bind("<Command-Shift-S>", lambda _e: self.save_as())
+            self.root.bind("<Command-f>", self.open_search)
+            self.root.bind("<Command-z>", lambda _e: self.undo())
+            self.root.createcommand("::tk::mac::OpenDocument", self.open_macos_document)
+            self.root.createcommand("::tk::mac::Quit", self.close)
         for target in (self.root, self.page_entry, self.search_entry, self.chat_input, self.transcript,
                        self.results, self.comment_list, self.comment_detail):
             target.bind("<Control-p>", self.print_shortcut)
+            if sys.platform == "darwin":
+                target.bind("<Command-p>", self.print_shortcut)
         self.root.bind("<Control-f>", self.open_search)
         self.root.bind("<Control-v>", lambda event: self.page_shortcut(event, 1))
         self.root.bind("<Control-b>", lambda event: self.page_shortcut(event, -1))
@@ -325,7 +342,7 @@ class Editor:
             "Ctrl+O   PDF を開く",
             "Ctrl+F   文書内検索",
             "F3 / Shift+F3   次／前の検索結果",
-            "Ctrl+C   PDFで選択した文字をコピー",
+            "Ctrl+C   選択した文字やハイライトをコピー",
             "Ctrl+V   チャット欄に貼り付け",
             "Ctrl+V / Ctrl+B   PDF 表示で次／前のページ",
             "Ctrl+クリック   Web リンクを開く",
@@ -354,11 +371,17 @@ class Editor:
         close = self.button(header, "×", self.close_search)
         close.pack_configure(side="right")
         self.query = tk.StringVar()
+        self.search_input_undo = []
+        self.previous_query = ""
+        self.query.trace_add("write", self.record_search_input)
         self.search_entry = tk.Entry(self.search_panel, textvariable=self.query, font=FONT,
                                      bg=BG, fg=INK, insertbackground=INK, relief="flat", width=27)
         self.search_entry.pack(fill="x", pady=(7, 4), ipady=6)
         self.search_entry.bind("<Return>", lambda _e: self.run_search())
         self.search_entry.bind("<Shift-Return>", lambda _e: self.next_hit(-1))
+        self.search_entry.bind("<Control-z>", self.undo_search_input)
+        if sys.platform == "darwin":
+            self.search_entry.bind("<Command-z>", self.undo_search_input)
         controls = tk.Frame(self.search_panel, bg=PANEL)
         controls.pack(fill="x", pady=(0, 6))
         self.button(controls, "検索", self.run_search)
@@ -379,6 +402,21 @@ class Editor:
         self.results.pack(side="left", fill="both", expand=True)
         scrollbar.configure(command=self.results.yview)
         self.results.bind("<<ListboxSelect>>", self.click_hit)
+
+    def record_search_input(self, *_args):
+        query = self.query.get()
+        if query != self.previous_query:
+            self.search_input_undo.append(self.previous_query)
+            if len(self.search_input_undo) > 100:
+                del self.search_input_undo[0]
+            self.previous_query = query
+
+    def undo_search_input(self, _event):
+        if self.search_input_undo:
+            self.previous_query = self.search_input_undo.pop()
+            self.query.set(self.previous_query)
+            self.search_entry.icursor("end")
+        return "break"
 
     def open_search(self, _event=None):
         if self.document is not None and not self.exporting:
@@ -559,6 +597,9 @@ class Editor:
         scroll.configure(command=self.comment_list.yview)
         self.comment_list.bind("<<ListboxSelect>>", self.jump_to_comment)
         self.comment_list.bind("<Delete>", self.delete_selected_highlight)
+        self.comment_list.bind("<Control-c>", self.copy_selection)
+        if sys.platform == "darwin":
+            self.comment_list.bind("<Command-c>", self.copy_selection)
         details = tk.Frame(self.comments_panel, bg=BG)
         details.pack(fill="x", pady=(6, 0))
         detail_scroll = ttk.Scrollbar(details, orient="vertical")
@@ -642,7 +683,11 @@ class Editor:
             self.show_comment_detail(note)
 
     def select_highlight_at(self, point):
-        self.select_highlight(self.highlight_at(point))
+        note = self.highlight_at(point)
+        if note is not None and self.text_selection:
+            self.text_selection = None
+            self.paint_marks()
+        self.select_highlight(note)
 
     def highlight_at(self, point):
         if point is None:
@@ -817,10 +862,11 @@ class Editor:
         scrollbar.configure(command=self.transcript.yview)
         self.chat_input = tk.Text(self.chat_panel, bg=BG, fg=INK, insertbackground=INK,
                                   font=FONT, width=31, height=4, padx=7, pady=5,
-                                  wrap="word", relief="flat")
+                                  wrap="word", relief="flat", undo=True)
         self.chat_input.pack(fill="x", pady=(8, 3))
         self.chat_input.bind("<Control-Return>", self.chat_action)
         self.chat_input.bind("<Shift-Return>", self.chat_action)
+        self.bind_input_undo(self.chat_input)
         self.attach_page = {"Codex": tk.BooleanVar(value=True), "Claude Code": tk.BooleanVar(value=True)}
         self.attach_button = tk.Checkbutton(
             self.chat_panel,
@@ -896,7 +942,7 @@ class Editor:
     def choose_chat_executable(self):
         service = self.chat_service
         is_codex = service == "Codex"
-        filetypes = (
+        filetypes = [(self.tr("すべてのファイル"), "*")] if sys.platform == "darwin" else (
             [("Codex", "codex.exe"), (self.tr("Windows 実行ファイル"), "*.exe")] if is_codex else
             [("Claude Code", ("claude", "claude.exe", "claude.cmd", "claude.bat")),
              (self.tr("すべてのファイル"), "*")]
@@ -908,7 +954,10 @@ class Editor:
         if not name:
             return
         file = Path(name)
-        if file.suffix.casefold() not in ((".exe",) if is_codex else CLAUDE_SUFFIXES):
+        valid = file.is_file() and os.access(file, os.X_OK) if sys.platform == "darwin" else (
+            file.suffix.casefold() in ((".exe",) if is_codex else CLAUDE_SUFFIXES)
+        )
+        if not valid:
             self.set_status(self.chat_status, "{service} の実行ファイルを選んでください。", service=service)
             return
         if is_codex:
@@ -996,6 +1045,8 @@ class Editor:
                            insertbackground=INK, font=FONT, padx=8, pady=8, yscrollcommand=scrollbar.set)
         contents.pack(side="left", fill="both", expand=True)
         contents.insert("1.0", post.text)
+        contents.edit_reset()
+        self.bind_input_undo(contents)
         scrollbar.configure(command=contents.yview)
         attach = tk.BooleanVar(master=dialog, value=self.attach_page[self.chat_service].get())
         tk.Checkbutton(dialog, text=self.tr("現在の表示ページのテキストを添付"), variable=attach,
@@ -1025,6 +1076,16 @@ class Editor:
         dialog.wait_visibility()
         dialog.grab_set()
         contents.focus_set()
+
+    def bind_input_undo(self, widget):
+        def undo_input(_event):
+            if widget.edit("canundo"):
+                widget.edit_undo()
+            return "break"
+
+        widget.bind("<Control-z>", undo_input)
+        if sys.platform == "darwin":
+            widget.bind("<Command-z>", undo_input)
 
     def chat_action(self, _event=None):
         self.send_chat()
@@ -1088,6 +1149,7 @@ class Editor:
                          attached_page=context["page"] if context else None)
         if from_draft:
             self.chat_input.delete("1.0", "end")
+            self.chat_input.edit_reset()
         history = session.recent_history(service)
         self.chat_cancel = Event()
         self.running_service = service
@@ -1213,7 +1275,8 @@ class Editor:
         executable = self.codex if self.chat_service == "Codex" else self.claude
         self.chat_edit.configure(state="normal" if can_edit and executable and not self.chat_cancel else "disabled")
         can_copy = ready and self.text_selection and self.text_selection[0] == self.index
-        self.copy_button.configure(state="normal" if can_copy else "disabled")
+        can_copy_highlight = ready and self.selected_highlight and self.selected_highlight.page == self.index
+        self.copy_button.configure(state="normal" if can_copy or can_copy_highlight else "disabled")
         self.replace_button.configure(state="normal" if can_copy and can_edit else "disabled")
         self.edit_comment_button.configure(state="normal" if self.can_edit_comment() else "disabled")
         self.comments_button.configure(state="normal" if ready else "disabled")
@@ -1298,6 +1361,10 @@ class Editor:
         if name:
             self.load(Path(name))
 
+    def open_macos_document(self, *paths):
+        if paths:
+            self.root.after_idle(self.load, Path(paths[0]))
+
     def open_dropped_files(self, event):
         if self.exporting:
             return REFUSE_DROP
@@ -1345,6 +1412,7 @@ class Editor:
         self.zoom = None
         self.fit_page_mode = False
         self.query.set("")
+        self.search_input_undo.clear()
         self.search_phrase = ""
         self.refresh_search()
         self.choose_tool("テキスト選択" if self.mode == "編集" else "移動")
@@ -1608,16 +1676,25 @@ class Editor:
         self.update_controls()
 
     def add_highlight(self, color, boxes):
+        self.text_selection = None
         self.marks.append(Mark(self.index, color, boxes))
         self.select_highlight(HighlightNote(self.index, boxes, "", mark_index=len(self.marks) - 1))
         self.set_status(self.status, "ハイライトを追加しました · 右クリックで操作を選択")
         self.paint_marks()
 
     def copy_selection(self, _event=None):
-        if not self.exporting and self.text_selection and self.text_selection[0] == self.index:
+        if self.exporting or self.document is None:
+            return "break"
+        if self.text_selection and self.text_selection[0] == self.index:
+            text = self.text_selection[1]
+        elif self.selected_highlight and self.selected_highlight.page == self.index:
+            text = text_in_highlight(self.document[self.index], self.selected_highlight.boxes, self.marks)
+        else:
+            text = ""
+        if text:
             try:
                 self.root.clipboard_clear()
-                self.root.clipboard_append(self.text_selection[1])
+                self.root.clipboard_append(text)
             except tk.TclError:
                 self.set_status(self.status, "クリップボードにコピーできませんでした。")
             else:
@@ -1914,8 +1991,16 @@ class Editor:
 
 if __name__ == "__main__":
     freeze_support()
+    if sys.argv[1:] == ["--version"]:
+        print(APP_VERSION)
+        sys.exit(0)
     root = TkinterDnD.Tk()
     editor = Editor(root)
+    if sys.argv[1:] == ["--smoke-test"]:
+        root.withdraw()
+        root.update()
+        editor.destroy_window()
+        sys.exit(0)
     if len(sys.argv) > 1:
         root.after_idle(editor.load, Path(sys.argv[1]))
     root.mainloop()

@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
 
 
@@ -218,7 +219,7 @@ TRANSLATIONS = {
     "Ctrl+O   PDF を開く": ("Ctrl+O   Open a PDF", "Ctrl+O   打开 PDF"),
     "Ctrl+F   文書内検索": ("Ctrl+F   Find in document", "Ctrl+F   在文档中搜索"),
     "F3 / Shift+F3   次／前の検索結果": ("F3 / Shift+F3   Next / previous match", "F3 / Shift+F3   下一个／上一个结果"),
-    "Ctrl+C   PDFで選択した文字をコピー": ("Ctrl+C   Copy selected PDF text", "Ctrl+C   复制选中的 PDF 文本"),
+    "Ctrl+C   選択した文字やハイライトをコピー": ("Ctrl+C   Copy selected or highlighted text", "Ctrl+C   复制选中或高亮的文本"),
     "Ctrl+V   チャット欄に貼り付け": ("Ctrl+V   Paste in chat", "Ctrl+V   粘贴到聊天框"),
     "Shift+Enter / Ctrl+Enter   チャット送信": ("Shift+Enter / Ctrl+Enter   Send chat message", "Shift+Enter / Ctrl+Enter   发送聊天消息"),
     "Ctrl+P   印刷": ("Ctrl+P   Print", "Ctrl+P   打印"),
@@ -323,6 +324,8 @@ def translate(language, key, **values):
 
 def settings_path():
     local = os.environ.get("LOCALAPPDATA")
+    if not local and sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / "PDFDesk" / "settings.json"
     return (Path(local) if local else Path.home() / ".config") / "PDFDesk" / "settings.json"
 
 

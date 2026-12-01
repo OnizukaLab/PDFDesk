@@ -2,11 +2,15 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 
-from claude_code import run_chat_process
+from claude_code import chat_environment, run_chat_process
 
 
 def locate_codex():
+    if sys.platform == "darwin":
+        found = shutil.which("codex", path=chat_environment()["PATH"])
+        return Path(found) if found else None
     found = shutil.which("codex.exe")
     if found:
         return Path(found)

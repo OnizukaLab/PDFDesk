@@ -2,7 +2,9 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from time import monotonic
 
@@ -10,7 +12,18 @@ from time import monotonic
 CLAUDE_SUFFIXES = ("", ".exe", ".cmd", ".bat")
 
 
+def chat_environment():
+    env = os.environ.copy()
+    if sys.platform == "darwin":
+        directories = (Path.home() / ".local/bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin"))
+        env["PATH"] = os.pathsep.join((env.get("PATH", os.defpath), *(str(path) for path in directories)))
+    return env
+
+
 def locate_claude():
+    if sys.platform == "darwin":
+        found = shutil.which("claude", path=chat_environment()["PATH"])
+        return Path(found) if found else None
     names = ("claude.exe", "claude.cmd", "claude.bat", "claude")
     for name in names:
         found = shutil.which(name)
@@ -31,6 +44,8 @@ def windows_tool(name):
 
 def claude_launch(executable, flags):
     executable = Path(executable).resolve()
+    if sys.platform == "darwin":
+        return [str(executable), *flags], {}, False
     suffix = executable.suffix.casefold()
     if suffix in (".cmd", ".bat"):
         cmd = windows_tool("cmd.exe")
@@ -106,16 +121,26 @@ def ask_claude(executable, question, history, page_context, stop):
 
 
 def run_chat_process(arguments, prompt, stop, service, *, launch_options=None, terminate_tree=False):
+    options = dict(launch_options or {})
+    if sys.platform == "win32":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
+    else:
+        options.update(env=chat_environment(), start_new_session=True)
     with TemporaryDirectory(prefix="pdf-desk-chat-") as directory, subprocess.Popen(
         arguments, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", errors="replace", cwd=directory,
-        creationflags=subprocess.CREATE_NO_WINDOW, **(launch_options or {}),
+        **options,
     ) as process:
         deadline = monotonic() + 120
         remaining_input = prompt
         while True:
             if stop.is_set() or monotonic() >= deadline:
-                if terminate_tree and process.poll() is None:
+                if sys.platform != "win32":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                elif terminate_tree and process.poll() is None:
                     # The command interpreter can have a live Node child
                     # holding the communication pipes.
                     try:

@@ -25,3 +25,7 @@ Source and license: https://github.com/pyinstaller/pyinstaller/tree/v6.22.3
 
 Inno Setup installer technology
 Source and license: https://github.com/jrsoftware/issrc
+
+PyObjC (macOS)
+License: MIT.
+Source and license: https://github.com/ronaldoussoren/pyobjc

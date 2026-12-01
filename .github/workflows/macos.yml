@@ -1,0 +1,70 @@
+name: macOS installers for 0.1.12
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/macos.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            architecture: arm64
+          - runner: macos-15-intel
+            architecture: x86_64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          architecture: ${{ matrix.architecture == 'arm64' && 'arm64' || 'x64' }}
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt PyInstaller==6.22.3
+      - name: Build and test the macOS installer
+        run: bash build-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macOS-${{ matrix.architecture }}
+          path: dist/PDFDesk-0.1.12-macOS-${{ matrix.architecture }}.dmg
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: macOS-*
+          path: installers
+          merge-multiple: true
+      - name: Attach to the existing release
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=v0.1.12
+          test "$(gh release view "$tag" --json tagName,isDraft,isPrerelease --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')" = "$tag"
+          for architecture in arm64 x86_64; do
+            name="PDFDesk-0.1.12-macOS-$architecture.dmg"
+            test -s "installers/$name"
+            if ! gh release view "$tag" --json assets --jq '.assets[].name' | grep -Fxq "$name"; then
+              gh release upload "$tag" "installers/$name"
+            fi
+          done
