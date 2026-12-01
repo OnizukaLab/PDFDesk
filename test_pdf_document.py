@@ -1,5 +1,6 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import json
 import unittest
 
 import pymupdf as pdf
@@ -7,7 +8,7 @@ from PIL import Image
 
 from ai_edits import parse_proposal
 from pdf_document import (
-    HIGHLIGHTS, HighlightComment, Mark, TextEditBatch, apply_text_edits, editable_lines,
+    HIGHLIGHTS, HighlightComment, HighlightDeletion, Mark, TextEditBatch, apply_text_edits, editable_lines,
     export_pdf, file_signature, highlight_boxes, highlight_notes,
     make_text_edit, page_text_for_chat, preview_highlights, search_document,
     select_page_text, selected_text_line, text_line_at,
@@ -116,6 +117,29 @@ class PdfExportTest(unittest.TestCase):
                 note, = highlight_notes(document, ())
                 self.assertEqual(note.text, "")
                 self.assertIn("Visible text", document[0].get_text())
+
+    def test_highlight_deletion_removes_only_targeted_notes(self):
+        with TemporaryDirectory() as folder, pdf.open() as source:
+            page = source.new_page()
+            page.insert_text((30, 40), "Text protected from annotation deletion")
+            removed = page.add_highlight_annot(pdf.Rect(30, 27, 60, 44))
+            retained = page.add_highlight_annot(pdf.Rect(150, 27, 180, 44))
+            retained.set_info(content="keep")
+            before = page.get_text()
+            marks = (
+                Mark(0, "青", ((80, 27, 130, 44),), "pending"),
+                HighlightComment(0, "comment before deletion", xref=removed.xref),
+                HighlightDeletion(0, xref=removed.xref),
+                HighlightDeletion(0, mark_index=0),
+            )
+            data = source.tobytes()
+            with pdf.open(stream=data) as reopened:
+                self.assertEqual([note.text for note in highlight_notes(reopened, marks)], ["keep"])
+            destination = Path(folder) / "saved.pdf"
+            export_pdf(data, None, marks, destination)
+            with pdf.open(destination) as saved:
+                self.assertEqual([note.text for note in highlight_notes(saved, ())], ["keep"])
+                self.assertEqual(saved[0].get_text(), before)
 
     def test_japanese_highlight_snaps_to_characters(self):
         with pdf.open() as source:
@@ -231,6 +255,42 @@ class PdfExportTest(unittest.TestCase):
             apply_text_edits(source, [TextEditBatch(0, tuple(edits))])
             self.assertIn("New title", source[0].get_text())
             self.assertIn("Leave this unchanged", source[0].get_text())
+
+    def test_ai_links_cover_wrapped_title_and_preserve_text(self):
+        title = "Efficient locking for concurrent operations on B-trees"
+        url = "https://doi.org/10.1145/319628.319663"
+        with pdf.open() as source:
+            page = source.new_page(width=420, height=300)
+            page.insert_text((20, 70), "[20] Efficient locking for concurrent")
+            page.insert_text((20, 93), "operations on B-trees. ACM Transactions.")
+            page.set_rotation(90)
+            before = page.get_text()
+            mask = tuple(page.search_for("B-trees")[0] * page.rotation_matrix)
+            for label, target, marks in (
+                (title, "javascript:alert(1)", ()),
+                (title, url, (Mark(0, "墨消し", (mask,)),)),
+                ("A different title", url, ()),
+            ):
+                with self.assertRaises(ValueError):
+                    parse_proposal(json.dumps({"links": [{"text": label, "url": target}]}),
+                                   0, [], page=page, marks=marks)
+            edits, preview, _ = parse_proposal(
+                json.dumps({"links": [{"text": title, "url": url}]}), 0, [], page=page,
+            )
+            self.assertEqual(len(edits[0].boxes), 2)
+            self.assertIn(url, preview)
+            self.assertGreater(edits[0].boxes[0][0], page.search_for("[20]")[0].x1)
+            self.assertLess(edits[0].boxes[1][2], page.search_for("ACM")[0].x0)
+            with TemporaryDirectory() as folder:
+                saved_path = Path(folder) / "linked.pdf"
+                export_pdf(source.tobytes(), None, (TextEditBatch(0, tuple(edits)),), saved_path)
+                with pdf.open(saved_path) as saved:
+                    result = saved[0]
+                    self.assertEqual(result.get_text(), before)
+                    self.assertEqual([link["uri"] for link in result.get_links()], [url, url])
+                    with self.assertRaises(ValueError):
+                        parse_proposal(json.dumps({"links": [{"text": title, "url": url}]}),
+                                       0, [], page=result)
 
     def test_replacement_of_selected_text_preserves_rest_of_line(self):
         with pdf.open() as source:

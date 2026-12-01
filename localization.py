@@ -23,7 +23,6 @@ TRANSLATIONS = {
     "ヘルプ ▾": ("Help ▾", "帮助 ▾"),
     "ショートカット一覧": ("Keyboard Shortcuts", "键盘快捷键"),
     "ショートカット一覧…": ("Keyboard Shortcuts…", "键盘快捷键…"),
-    "閲覧モード": ("Read Mode", "阅读模式"),
     "コメントモード": ("Comment Mode", "批注模式"),
     "編集モード": ("Edit Mode", "编辑模式"),
     "移動": ("Pan", "平移"),
@@ -32,6 +31,13 @@ TRANSLATIONS = {
     "選択した文字を変更": ("Replace Selection", "替换所选文本"),
     "行を編集": ("Edit Line", "编辑行"),
     "ハイライト": ("Highlight", "高亮"),
+    "Delete   選択したハイライトを削除": ("Delete   Remove the selected highlight", "Delete   删除选中的高亮"),
+    "ハイライトを削除しました · 保存すると PDF に反映します": (
+        "Highlight removed · Save to write changes to the PDF", "已删除高亮 · 保存后写入 PDF",
+    ),
+    "ハイライトを削除できませんでした": ("Could Not Remove Highlight", "无法删除高亮"),
+    "ハイライトを元に戻しました": ("Highlight restored", "已恢复高亮"),
+    "削除するハイライトが見つかりませんでした。": ("The highlight to remove was not found.", "未找到要删除的高亮。"),
     "● 黄": ("● Yellow", "● 黄"),
     "● 緑": ("● Green", "● 绿"),
     "● 青": ("● Blue", "● 蓝"),
@@ -118,6 +124,9 @@ TRANSLATIONS = {
     "{page} ページの {count} 行に編集案を反映しました。": (
         "Applied edits to {count} lines on page {page}.", "已应用对第 {page} 页 {count} 行的编辑。",
     ),
+    "{page} ページに {count} 件の変更を適用しました。": (
+        "Applied {count} changes on page {page}.", "已在第 {page} 页应用 {count} 项更改。",
+    ),
     "{service} の編集案 · {page} ページ": ("{service} Edits · Page {page}", "{service} 编辑建议 · 第 {page} 页"),
     "変更前後を確認してください。適用後は保存するまで元のファイルに反映されません。": (
         "Review the changes before applying. Save the PDF to write them to the file.",
@@ -128,9 +137,6 @@ TRANSLATIONS = {
         "Line {line}\nBefore  {before}\nAfter  {after}", "第 {line} 行\n修改前　{before}\n修改后　{after}",
     ),
     "（削除）": ("(deleted)", "（删除）"),
-    "未保存の変更があります。保存はコメントまたは編集モードから行えます。": (
-        "Unsaved changes. Save in Comment or Edit Mode.", "有未保存的更改。请在批注或编辑模式下保存。",
-    ),
     "ハイライトの色か墨消しを選び、範囲をドラッグ": (
         "Choose a highlight color or Redact, then drag over the area.", "选择高亮颜色或涂黑，然后拖选范围。",
     ),
@@ -215,7 +221,10 @@ TRANSLATIONS = {
     ),
     "Page Up / Page Down   上下スクロール": ("Page Up / Page Down   Scroll up / down", "Page Up / Page Down   向上／向下滚动"),
     "F1   この一覧": ("F1   Show shortcuts", "F1   显示快捷键"),
-    "Ctrl+V / Ctrl+B   次／前のページ": ("Ctrl+V / Ctrl+B   Next / previous page", "Ctrl+V / Ctrl+B   下一页／上一页"),
+    "Ctrl+V / Ctrl+B   PDF 表示で次／前のページ": (
+        "Ctrl+V / Ctrl+B   Next / previous page in the PDF view", "Ctrl+V / Ctrl+B   PDF 视图中跳转至下一页／上一页",
+    ),
+    "Ctrl+クリック   Web リンクを開く": ("Ctrl+click   Open web link", "Ctrl+单击   打开网页链接"),
     "色か墨消しを選び、範囲をドラッグ": ("Choose a color or Redact, then drag over the area", "选择颜色或涂黑，然后拖选范围"),
     "ハイライトを右クリックしてコメント入力": (
         "Right-click a highlight to edit its comment", "右键点击高亮以编辑评论",
@@ -245,8 +254,32 @@ TRANSLATIONS = {
         "Another app changed the file. Use Save As.", "文件已被其他应用修改。请使用「另存为」。",
     ),
     "編集案の形式を読み取れませんでした。": ("Could not read the format of the proposed edits.", "无法读取编辑建议的格式。"),
-    "1回の編集案は12行までです。範囲を絞ってください。": (
-        "An edit request can cover up to 12 lines. Narrow the range.", "每次编辑请求最多可涉及 12 行。请缩小范围。",
+    "1回の編集案は12件までです。範囲を絞ってください。": (
+        "An edit request can contain up to 12 changes. Narrow the range.", "每次编辑请求最多可包含 12 项更改。请缩小范围。",
+    ),
+    "リンクを追加\n対象　{text}\nリンク先　{url}": (
+        "Add link\nText  {text}\nURL  {url}", "添加链接\n文本　{text}\n网址　{url}",
+    ),
+    "編集案に有効なリンク対象の文字列がありません。": (
+        "The proposal has no valid link text.", "编辑建议中没有有效的链接文本。",
+    ),
+    "リンク先には有効な HTTP または HTTPS の URL を指定してください。": (
+        "Enter a valid HTTP or HTTPS URL.", "请输入有效的 HTTP 或 HTTPS 网址。",
+    ),
+    "リンクを付ける文字列がこのページに見つかりません。": (
+        "The link text was not found on this page.", "在此页中找不到要添加链接的文本。",
+    ),
+    "リンクを付ける文字列が複数あります。対象を一つに絞ってください。": (
+        "The link text appears more than once. Specify a unique target.", "链接文本出现多次。请指定唯一目标。",
+    ),
+    "墨消しを指定した範囲にリンクを追加できません。": (
+        "A link cannot overlap an area marked for redaction.", "链接不能与标记为涂黑的区域重叠。",
+    ),
+    "指定範囲にはすでにリンクがあります。": (
+        "The selected text already contains a link.", "所选文本中已经有链接。",
+    ),
+    "リンクの範囲が別の変更と重なっています。": (
+        "The link overlaps another proposed change.", "链接范围与同一建议中的另一项更改重叠。",
     ),
     "編集案に無効な行が含まれています。": ("The proposed edits contain an invalid line.", "编辑建议包含无效的文本行。"),
     "編集案に無効な行番号が含まれています。": ("The proposed edits contain an invalid line number.", "编辑建议包含无效的行号。"),

@@ -9,6 +9,7 @@ import sys
 from threading import Event
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
+import webbrowser
 
 import pymupdf as pdf
 from PIL import Image, ImageTk
@@ -20,9 +21,9 @@ from claude_code import CLAUDE_SUFFIXES, ask_claude, locate_claude
 from codex_code import ask_codex, locate_codex
 from localization import LANGUAGES, load_language, save_language, translate
 from pdf_document import (
-    HIGHLIGHTS, HighlightComment, HighlightNote, Mark, TextEditBatch, apply_text_edits, editable_lines,
-    export_pdf, file_signature, highlight_boxes, highlight_notes,
-    make_text_edit, open_document, page_text_for_chat, preview_highlights,
+    HIGHLIGHTS, HighlightComment, HighlightDeletion, HighlightNote, LinkEdit, Mark, TextEditBatch,
+    apply_document_edits, editable_lines, export_pdf, file_signature, group_marks, highlight_boxes, highlight_notes, is_web_url,
+    make_text_edit, open_document, page_links, page_text_for_chat, preview_highlights,
     search_document, select_page_text, selected_text_line, text_line_at,
 )
 from windows_print import print_pdf
@@ -62,7 +63,7 @@ class Editor:
         self.zoom = None
         self.fit_page_mode = False
         self.drag = None
-        self.pan_start = None
+        self.pointer_start = None
         self.selected_highlight = None
         self.comment_notes = []
         self.text_selection = None
@@ -71,8 +72,8 @@ class Editor:
         self.page_image = None
         self.image_size = None
         self.origin = (0, 0)
-        self.mode = "閲覧"
-        self.tool = "閲覧"
+        self.mode = "コメント"
+        self.tool = "移動"
         self.exporting = False
         self.search_hits = []
         self.search_phrase = ""
@@ -88,7 +89,7 @@ class Editor:
         self.executor = ProcessPoolExecutor(max_workers=1)
         self.chat_executor = ThreadPoolExecutor(max_workers=1)
         self.build()
-        self.set_mode("閲覧")
+        self.set_mode("コメント")
 
     def tr(self, key, **values):
         return translate(self.language, key, **values)
@@ -154,6 +155,7 @@ class Editor:
         self.search_button = self.button(actions, "検索", self.open_search)
         self.print_button = self.button(actions, "印刷", self.print_document)
         self.file_edit_actions = tk.Frame(actions, bg=BG)
+        self.file_edit_actions.pack(side="left")
         self.save_button = self.button(self.file_edit_actions, "保存", self.save)
         self.save_button.configure(bg="#20446f")
         self.save_as_button = self.button(self.file_edit_actions, "別名で保存", self.save_as)
@@ -192,9 +194,9 @@ class Editor:
         mode_bar.pack(fill="x")
         self.mode_buttons = {
             name: self.button(mode_bar, f"{name}モード", lambda name=name: self.set_mode(name))
-            for name in ("閲覧", "コメント", "編集")
+            for name in ("コメント", "編集")
         }
-        self.tool_buttons = {"閲覧": self.button(mode_bar, "移動", lambda: self.choose_tool("閲覧"))}
+        self.tool_buttons = {"移動": self.button(mode_bar, "移動", lambda: self.choose_tool("移動"))}
         self.tool_buttons["テキスト選択"] = self.button(
             mode_bar, "テキスト選択", lambda: self.choose_tool("テキスト選択"),
         )
@@ -267,10 +269,12 @@ class Editor:
         self.canvas.bind("<ButtonPress-1>", self.start_drag)
         self.canvas.bind("<B1-Motion>", self.move_drag)
         self.canvas.bind("<ButtonRelease-1>", self.end_drag)
+        self.canvas.bind("<Control-ButtonRelease-1>", self.open_page_link)
         self.canvas.bind("<Double-Button-1>", self.edit_text)
         self.canvas.bind("<ButtonRelease-3>", self.right_click_highlight)
         self.canvas.bind("<MouseWheel>", self.scroll)
         self.canvas.bind("<Control-c>", self.copy_selection)
+        self.canvas.bind("<Delete>", self.delete_selected_highlight)
         if isinstance(self.root, TkinterDnD.Tk):
             # Register the page surface and its toplevel so a file can also
             # be dropped over the surrounding controls.
@@ -284,8 +288,8 @@ class Editor:
                        self.results, self.comment_list, self.comment_detail):
             target.bind("<Control-p>", self.print_shortcut)
         self.root.bind("<Control-f>", self.open_search)
-        self.root.bind("<Control-v>", lambda event: self.read_page_key(event, 1))
-        self.root.bind("<Control-b>", lambda event: self.read_page_key(event, -1))
+        self.root.bind("<Control-v>", lambda event: self.page_shortcut(event, 1))
+        self.root.bind("<Control-b>", lambda event: self.page_shortcut(event, -1))
         self.root.bind("<F3>", lambda _e: self.next_hit(1))
         self.root.bind("<Shift-F3>", lambda _e: self.next_hit(-1))
         for key in ("equal", "plus", "KP_Add"):
@@ -306,10 +310,10 @@ class Editor:
 
     def show_shortcuts(self):
         mode_shortcuts = {
-            "閲覧": ("Ctrl+V / Ctrl+B   次／前のページ",),
             "コメント": (
                 "色か墨消しを選び、範囲をドラッグ",
                 "ハイライトを右クリックしてコメント入力",
+                "Delete   選択したハイライトを削除",
                 "Shift+Enter   入力したコメントを適用",
                 "「コメント一覧」の項目を選ぶと該当箇所へ移動",
             ),
@@ -321,15 +325,17 @@ class Editor:
             "F3 / Shift+F3   次／前の検索結果",
             "Ctrl+C   PDFで選択した文字をコピー",
             "Ctrl+V   チャット欄に貼り付け",
+            "Ctrl+V / Ctrl+B   PDF 表示で次／前のページ",
+            "Ctrl+クリック   Web リンクを開く",
             "Shift+Enter / Ctrl+Enter   チャット送信",
             "Ctrl+P   印刷",
             "Ctrl++ / Ctrl+− / Ctrl+0   拡大／縮小／全体表示",
             "Page Up / Page Down   上下スクロール",
             "F1   この一覧",
+            "Ctrl+S / Ctrl+Shift+S   保存／別名で保存",
+            "Ctrl+Z   変更を取り消す",
             "", f"{self.mode}モード", *mode_shortcuts,
         ]
-        if self.mode != "閲覧":
-            lines.extend(("Ctrl+S / Ctrl+Shift+S   保存／別名で保存", "Ctrl+Z   変更を取り消す"))
         messagebox.showinfo(
             self.tr("ショートカット一覧"), "\n".join(self.tr(line) for line in lines),
             parent=self.root,
@@ -457,7 +463,7 @@ class Editor:
             self.hide_comments()
             self.canvas.focus_set()
         else:
-            self.choose_tool("閲覧")
+            self.choose_tool("移動")
 
     def refresh_search(self):
         self.search_hits = []
@@ -550,6 +556,7 @@ class Editor:
         self.comment_list.pack(side="left", fill="both", expand=True)
         scroll.configure(command=self.comment_list.yview)
         self.comment_list.bind("<<ListboxSelect>>", self.jump_to_comment)
+        self.comment_list.bind("<Delete>", self.delete_selected_highlight)
         details = tk.Frame(self.comments_panel, bg=BG)
         details.pack(fill="x", pady=(6, 0))
         detail_scroll = ttk.Scrollbar(details, orient="vertical")
@@ -633,8 +640,7 @@ class Editor:
             self.show_comment_detail(note)
 
     def select_highlight_at(self, point):
-        if point is not None:
-            self.select_highlight(self.highlight_at(point))
+        self.select_highlight(self.highlight_at(point))
 
     def highlight_at(self, point):
         if point is None:
@@ -700,6 +706,28 @@ class Editor:
         return (self.mode == "コメント" and not self.exporting and self.document is not None
                 and self.selected_highlight is not None and self.selected_highlight.page == self.index
                 and bool(self.document.permissions & pdf.PDF_PERM_ANNOTATE))
+
+    def delete_selected_highlight(self, _event):
+        if not self.can_edit_comment():
+            return
+        note = self.selected_highlight
+        deletion = HighlightDeletion(note.page, xref=note.xref, mark_index=note.mark_index)
+        if note.xref is not None:
+            try:
+                self.rebuild_document_edits((*self.marks, deletion))
+            except (ValueError, RuntimeError) as error:
+                self.notify(messagebox.showerror, "ハイライトを削除できませんでした", str(error))
+                return "break"
+        self.marks.append(deletion)
+        self.selected_highlight = None
+        self.refresh_comments()
+        if note.xref is None:
+            self.paint_marks()
+        else:
+            self.render()
+        self.update_controls()
+        self.set_status(self.status, "ハイライトを削除しました · 保存すると PDF に反映します")
+        return "break"
 
     def apply_highlight_comment(self, note, comment):
         self.marks.append(HighlightComment(note.page, comment, xref=note.xref, mark_index=note.mark_index))
@@ -1020,6 +1048,8 @@ class Editor:
             context = {"page": proposal[2] + 1, "edit_request": True, "editable_lines": [
                 {"line": number, "text": line[0]} for number, line in enumerate(proposal[3], start=1)
             ]}
+            if not proposal[3]:
+                context["linkable_text"] = page_text_for_chat(self.document[self.index], self.marks)[:12_000]
             model_question = proposal_request(question)
         session = self.chat_session
         self.append_chat(session, service, "あなた", question, editing=editing, reposted=reposted,
@@ -1047,7 +1077,7 @@ class Editor:
             if length > 12_000:
                 break
             selected.append(line)
-        if not selected:
+        if not selected and not page_text_for_chat(page, self.marks).strip():
             self.set_status(self.chat_status, "このページには編集できる行がありません。")
             return None
         return self.document, tuple(self.marks), self.index, selected
@@ -1084,19 +1114,23 @@ class Editor:
         if self.document is not document or tuple(self.marks) != marks or self.exporting:
             return self.tr("文書が変わったため編集案を反映できません。対象ページから作成し直してください。")
         try:
-            edits, preview, reason = parse_proposal(answer, page, lines, language=self.language)
+            edits, preview, reason = parse_proposal(
+                answer, page, lines, page=document[page], marks=marks, language=self.language,
+            )
             if not edits:
                 return reason or self.tr("このページに適用できる編集案はありません。")
             if not self.confirm_edit_proposal(service, page, preview):
                 return self.tr("編集案の適用をキャンセルしました。")
             batch = TextEditBatch(page, tuple(edits))
-            self.rebuild_text_edits((*self.marks, batch))
+            self.rebuild_document_edits((*self.marks, batch))
         except (ValueError, RuntimeError) as error:
             return self.tr(str(error))
         self.marks.append(batch)
         self.index = page
         self.after_text_edit()
-        summary = self.tr("{page} ページの {count} 行に編集案を反映しました。", page=page + 1, count=len(edits))
+        message = ("{page} ページに {count} 件の変更を適用しました。" if any(isinstance(edit, LinkEdit) for edit in edits)
+                   else "{page} ページの {count} 行に編集案を反映しました。")
+        summary = self.tr(message, page=page + 1, count=len(edits))
         return f"{summary}\n\n{preview}"
 
     def confirm_edit_proposal(self, service, page, preview):
@@ -1138,11 +1172,10 @@ class Editor:
 
     def update_controls(self):
         ready = self.document is not None and not self.exporting
-        can_save = ready and self.mode != "閲覧"
         can_edit = ready and self.mode == "編集"
         self.open_button.configure(state="disabled" if self.exporting else "normal")
-        self.save_button.configure(state="normal" if can_save and self.marks else "disabled")
-        self.save_as_button.configure(state="normal" if can_save else "disabled")
+        self.save_button.configure(state="normal" if ready and self.marks else "disabled")
+        self.save_as_button.configure(state="normal" if ready else "disabled")
         self.search_button.configure(state="normal" if ready else "disabled")
         self.print_button.configure(state="normal" if ready else "disabled")
         executable = self.codex if self.chat_service == "Codex" else self.claude
@@ -1152,12 +1185,12 @@ class Editor:
         self.replace_button.configure(state="normal" if can_copy and can_edit else "disabled")
         self.edit_comment_button.configure(state="normal" if self.can_edit_comment() else "disabled")
         self.comments_button.configure(state="normal" if ready else "disabled")
-        self.undo_button.configure(state="normal" if can_save and self.marks else "disabled")
+        self.undo_button.configure(state="normal" if ready and self.marks else "disabled")
         for button in (self.page_entry, self.minus_button, self.plus_button,
                        self.fit_button, self.fit_page_button):
             button.configure(state="normal" if ready else "disabled")
         for name, button in self.tool_buttons.items():
-            button.configure(state="normal" if ready or name == "閲覧" else "disabled")
+            button.configure(state="normal" if ready or name == "移動" else "disabled")
         self.page_number.set(str(self.index + 1) if self.document else "–")
         self.page_total.configure(text=f"/ {self.document.page_count}" if self.document else "/ –")
         if self.path:
@@ -1181,20 +1214,13 @@ class Editor:
         self.comment_tools.pack_forget()
         self.edit_tools.pack_forget()
         self.chat_edit.pack_forget()
-        if mode != "閲覧":
-            self.file_edit_actions.pack(side="left", before=self.chat_button)
-            self.change_tools.pack(fill="x", pady=(4, 0))
-            tools = self.edit_tools if mode == "編集" else self.comment_tools
-            tools.pack(side="left", before=self.undo_button)
-            if mode == "編集":
-                self.chat_edit.pack(side="left", padx=2, before=self.chat_stop)
-        else:
-            self.file_edit_actions.pack_forget()
-            self.change_tools.pack_forget()
-        self.choose_tool("テキスト選択" if mode == "編集" else "閲覧")
-        if mode == "閲覧" and self.dirty():
-            self.set_status(self.status, "未保存の変更があります。保存はコメントまたは編集モードから行えます。")
-        elif mode == "コメント" and self.document is not None:
+        self.change_tools.pack(fill="x", pady=(4, 0))
+        tools = self.edit_tools if mode == "編集" else self.comment_tools
+        tools.pack(side="left", before=self.undo_button)
+        if mode == "編集":
+            self.chat_edit.pack(side="left", padx=2, before=self.chat_stop)
+        self.choose_tool("テキスト選択" if mode == "編集" else "移動")
+        if mode == "コメント" and self.document is not None:
             self.set_status(self.status, "ハイライトの色か墨消しを選び、範囲をドラッグ")
         self.canvas.focus_set()
         self.update_controls()
@@ -1208,11 +1234,11 @@ class Editor:
         self.tool = name
         for key, button in self.tool_buttons.items():
             button.configure(bg="#334967" if key == name else PANEL)
-        cursor = {"閲覧": "fleur", "編集": "xterm", "テキスト選択": "xterm"}.get(name, "crosshair")
+        cursor = {"移動": "fleur", "編集": "xterm", "テキスト選択": "xterm"}.get(name, "crosshair")
         self.canvas.configure(cursor=cursor)
         if self.exporting:
             return
-        if name == "閲覧":
+        if name == "移動":
             hint = "ドラッグで移動" if self.document else "Ctrl+O で PDF を開く"
         elif name == "墨消し":
             hint = "墨消ししたい範囲をドラッグ"
@@ -1289,7 +1315,7 @@ class Editor:
         self.query.set("")
         self.search_phrase = ""
         self.refresh_search()
-        self.choose_tool("テキスト選択" if self.mode == "編集" else "閲覧")
+        self.choose_tool("テキスト選択" if self.mode == "編集" else "移動")
         self.canvas.focus_set()
         self.update_controls()
         self.render(reset=True)
@@ -1365,7 +1391,7 @@ class Editor:
         if self.base_image is None:
             return
         self.canvas.delete("mark")
-        marks = [mark for mark in self.marks if mark.page == self.index]
+        marks = group_marks(self.marks).get(self.index, ())
         colors = [mark for mark in marks if mark.tool in HIGHLIGHTS]
         if self.text_selection and self.text_selection[0] == self.index:
             colors.append(Mark(self.index, "青", self.text_selection[2]))
@@ -1388,10 +1414,10 @@ class Editor:
         if self.exporting or self.image_size is None:
             return
         self.canvas.focus_set()
-        if self.tool == "閲覧":
+        self.pointer_start = event.x, event.y
+        if self.tool == "移動":
             self.canvas.scan_mark(event.x, event.y)
             self.drag = "pan"
-            self.pan_start = event.x, event.y
         elif self.tool != "編集":
             self.drag = self.point_at(event)
 
@@ -1438,15 +1464,15 @@ class Editor:
         if replacement is None or replacement == selected:
             return
         edit = make_text_edit(self.index, line, original[:left] + replacement + original[right:])
-        self.rebuild_text_edits((*self.marks, edit))
+        self.rebuild_document_edits((*self.marks, edit))
         self.marks.append(edit)
         self.after_text_edit()
         self.set_status(self.status, "文字を変更しました · 保存すると PDF に反映します")
 
-    def rebuild_text_edits(self, marks):
+    def rebuild_document_edits(self, marks):
         edited = open_document(self.data, self.password)
         try:
-            apply_text_edits(edited, marks)
+            apply_document_edits(edited, marks)
         except Exception:
             edited.close()
             raise
@@ -1472,15 +1498,18 @@ class Editor:
 
     def cancel_drag(self):
         self.drag = None
-        self.pan_start = None
+        self.pointer_start = None
         self.canvas.delete("drag")
 
     def end_drag(self, event):
         start = self.drag
-        pan_start = self.pan_start
+        pointer_start = self.pointer_start
         self.cancel_drag()
-        if (pan_start is not None and self.mode == "コメント"
-                and math.dist(pan_start, (event.x, event.y)) < 3):
+        if (pointer_start is not None and self.mode == "コメント"
+                and math.dist(pointer_start, (event.x, event.y)) < 3):
+            if self.tool == "テキスト選択":
+                self.text_selection = None
+                self.paint_marks()
             self.select_highlight_at(self.point_at(event))
             return
         if not isinstance(start, tuple):
@@ -1507,9 +1536,6 @@ class Editor:
         page = self.document[self.index]
         boxes = ()
         if self.tool in HIGHLIGHTS:
-            if math.dist(start, (x, y)) * self.render_scale < 3:
-                self.select_highlight_at(self.point_at(event))
-                return
             _, boxes = select_page_text(page, start, (x, y), self.marks, text_start_only=True)
         if not boxes:
             if min(selection.width, selection.height) * self.render_scale < 3:
@@ -1539,19 +1565,16 @@ class Editor:
         return "break"
 
     def undo(self):
-        if self.mode == "閲覧" or not self.marks or self.exporting:
+        if not self.marks or self.exporting:
             return
         mark = self.marks[-1]
-        if mark.tool == "編集":
+        restored_annotation = isinstance(mark, HighlightDeletion) and mark.xref is not None
+        if mark.tool == "編集" or restored_annotation:
             try:
-                self.rebuild_text_edits(self.marks[:-1])
+                self.rebuild_document_edits(self.marks[:-1])
             except (ValueError, RuntimeError) as error:
                 self.notify(messagebox.showerror, "元に戻せませんでした", str(error))
                 return
-            self.marks.pop()
-            self.index = mark.page
-            self.after_text_edit()
-            return
         self.marks.pop()
         self.selected_highlight = None
         self.refresh_comments()
@@ -1559,19 +1582,24 @@ class Editor:
             self.refresh_search()
         reset = self.index != mark.page
         self.index = mark.page
+        if mark.tool == "編集":
+            self.after_text_edit()
+            return
         self.update_controls()
-        if reset:
-            self.render(reset=True)
+        if reset or restored_annotation:
+            self.render(reset=reset)
         else:
             self.paint_marks()
+        if isinstance(mark, HighlightDeletion):
+            self.set_status(self.status, "ハイライトを元に戻しました")
 
     def key_page(self, event, offset):
         if event.widget in (self.root, self.canvas):
             self.scroll_vertical(offset, "pages")
             return "break"
 
-    def read_page_key(self, event, offset):
-        if self.mode == "閲覧" and event.widget in (self.root, self.canvas) and self.document is not None:
+    def page_shortcut(self, event, offset):
+        if event.widget in (self.root, self.canvas) and self.document is not None and not self.exporting:
             self.show_page(self.index + offset)
             return "break"
 
@@ -1581,6 +1609,21 @@ class Editor:
         except ValueError:
             index = self.index
         self.show_page(index)
+
+    def open_page_link(self, event):
+        if self.exporting or self.document is None or self.image_size is None:
+            return self.end_drag(event)
+        point = self.point_at(event)
+        if point is None or self.pointer_start is None or math.dist(self.pointer_start, (event.x, event.y)) >= 3:
+            return self.end_drag(event)
+        masks = [pdf.Rect(box) for mark in self.marks if mark.page == self.index and mark.tool == "墨消し"
+                 for box in mark.boxes]
+        for bounds, url in page_links(self.document[self.index], self.marks):
+            if pdf.Point(point) in bounds and is_web_url(url) and not any(bounds.intersects(mask) for mask in masks):
+                self.cancel_drag()
+                webbrowser.open(url)
+                return "break"
+        return self.end_drag(event)
 
     def show_page(self, index):
         if self.document is None or self.exporting:
@@ -1658,11 +1701,11 @@ class Editor:
             self.canvas.yview_moveto(page_offset - page)
 
     def save(self):
-        if self.mode != "閲覧" and self.document is not None and self.marks and not self.exporting:
+        if self.document is not None and self.marks and not self.exporting:
             self.save_to(self.path)
 
     def save_as(self):
-        if self.mode == "閲覧" or self.document is None or self.exporting:
+        if self.document is None or self.exporting:
             return
         redacted = any(mark.tool == "墨消し" for mark in self.marks)
         suffix = self.tr("墨消し" if redacted else "コピー")

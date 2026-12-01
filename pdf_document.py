@@ -2,7 +2,9 @@ from dataclasses import dataclass, replace
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
+from urllib.parse import urlsplit
 
 import pymupdf as pdf
 from PIL import Image, ImageChops
@@ -35,6 +37,14 @@ class HighlightComment:
 
 
 @dataclass(frozen=True)
+class HighlightDeletion:
+    page: int
+    xref: int | None = None
+    mark_index: int | None = None
+    tool = "highlight_deletion"
+
+
+@dataclass(frozen=True)
 class HighlightNote:
     page: int
     boxes: tuple[tuple[float, float, float, float], ...]
@@ -60,9 +70,16 @@ class TextEdit:
 
 
 @dataclass(frozen=True)
+class LinkEdit:
+    page: int
+    boxes: tuple[tuple[float, float, float, float], ...]
+    url: str
+
+
+@dataclass(frozen=True)
 class TextEditBatch:
     page: int
-    edits: tuple[TextEdit, ...]
+    edits: tuple[TextEdit | LinkEdit, ...]
     tool = "編集"
 
 
@@ -107,18 +124,22 @@ def add_highlight(page, mark, transform):
 
 
 def highlight_notes(document, marks, page_number=None):
+    deleted = deleted_highlights(marks)
     updates = {(mark.page, mark.xref, mark.mark_index): mark.text
                for mark in marks if isinstance(mark, HighlightComment)}
     pages = document if page_number is None else (document[page_number],)
     for page in pages:
         for annot in page.annots(types=(pdf.PDF_ANNOT_HIGHLIGHT,)):
+            if (page.number, annot.xref, None) in deleted:
+                continue
             vertices = annot.vertices or ()
             rects = [pdf.Quad(vertices[i:i + 4]).rect for i in range(0, len(vertices) - 3, 4)]
             boxes = tuple(tuple(rect * page.rotation_matrix) for rect in (rects or [annot.rect]))
             text = updates.get((page.number, annot.xref, None), annot.info.get("content") or "")
             yield HighlightNote(page.number, boxes, text, xref=annot.xref)
     for index, mark in enumerate(marks):
-        if mark.tool in HIGHLIGHTS and (page_number is None or mark.page == page_number):
+        if (mark.tool in HIGHLIGHTS and (page_number is None or mark.page == page_number)
+                and (mark.page, None, index) not in deleted):
             text = updates.get((mark.page, None, index), mark.comment)
             yield HighlightNote(mark.page, mark.boxes, text, mark_index=index)
 
@@ -249,16 +270,24 @@ def select_page_text(page, start, end, marks, *, text_start_only=False):
 
 
 def group_marks(marks):
+    deleted = deleted_highlights(marks)
     pending_comments = {mark.mark_index: mark.text for mark in marks
                         if isinstance(mark, HighlightComment) and mark.mark_index is not None}
     pages = {}
     for index, mark in enumerate(marks):
-        if isinstance(mark, HighlightComment) and mark.mark_index is not None:
+        if isinstance(mark, HighlightDeletion) or (mark.page, None, index) in deleted:
             continue
+        if isinstance(mark, HighlightComment):
+            if mark.mark_index is not None or (mark.page, mark.xref, None) in deleted:
+                continue
         if index in pending_comments:
             mark = replace(mark, comment=pending_comments[index])
         pages.setdefault(mark.page, []).append(mark)
     return pages
+
+
+def deleted_highlights(marks):
+    return {(mark.page, mark.xref, mark.mark_index) for mark in marks if isinstance(mark, HighlightDeletion)}
 
 
 def page_lines(page, *, raw=False):
@@ -350,12 +379,80 @@ def make_text_edit(page_number, line, replacement):
     return TextEdit(page_number, erase, origin, size, color, font, replacement)
 
 
+def is_web_url(url):
+    if not isinstance(url, str) or not 1 <= len(url) <= 2048:
+        return False
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 or char == "\\" for char in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        return (parsed.scheme in ("https", "http") and bool(parsed.hostname)
+                and parsed.username is None and parsed.password is None
+                and (parsed.port is None or parsed.port > 0))
+    except ValueError:
+        return False
+
+
+def make_link_edit(page, label, url, marks):
+    if not is_web_url(url):
+        raise ValueError("リンク先には有効な HTTP または HTTPS の URL を指定してください。")
+    text = " ".join(label.split())
+    characters = []
+    rectangles = []
+    for index, line in enumerate(page_lines(page, raw=True)):
+        glyphs = [glyph for span in line["spans"] for glyph in span["chars"]]
+        raw = "".join(glyph["c"] for glyph in glyphs)
+        for word in re.finditer(r"\S+", raw):
+            if characters:
+                characters.append(" ")
+                rectangles.append(None)
+            for offset in range(word.start(), word.end()):
+                characters.append(raw[offset])
+                rectangles.append((index, glyphs[offset]["bbox"]))
+    page_text = "".join(characters)
+    start = page_text.find(text)
+    if not text or start < 0:
+        raise ValueError("リンクを付ける文字列がこのページに見つかりません。")
+    if page_text.find(text, start + 1) >= 0:
+        raise ValueError("リンクを付ける文字列が複数あります。対象を一つに絞ってください。")
+    rows = {}
+    for location in rectangles[start:start + len(text)]:
+        if location is not None:
+            index, bounds = location
+            rows.setdefault(index, pdf.Rect())
+            rows[index] |= pdf.Rect(bounds)
+    masks = [pdf.Rect(box) for mark in marks if mark.page == page.number and mark.tool == "墨消し"
+             for box in mark.boxes]
+    for bounds in rows.values():
+        if any((bounds * page.rotation_matrix).intersects(mask) for mask in masks):
+            raise ValueError("墨消しを指定した範囲にリンクを追加できません。")
+    existing = [bounds for bounds, _url in page_links(page, marks)]
+    if any((bounds * page.rotation_matrix).intersects(link) for bounds in rows.values() for link in existing):
+        raise ValueError("指定範囲にはすでにリンクがあります。")
+    return LinkEdit(page.number, tuple(tuple(bounds) for bounds in rows.values()), url)
+
+
+def page_links(page, marks):
+    for link in page.get_links():
+        yield link["from"], link.get("uri") if link["kind"] == pdf.LINK_URI else None
+    for mark in marks:
+        if isinstance(mark, TextEditBatch) and mark.page == page.number:
+            for edit in mark.edits:
+                if isinstance(edit, LinkEdit):
+                    for bounds in edit.boxes:
+                        yield pdf.Rect(bounds) * page.rotation_matrix, edit.url
+
+
 def apply_text_edits(document, marks):
     edits = (edit for mark in marks for edit in (
         mark.edits if isinstance(mark, TextEditBatch) else (mark,) if isinstance(mark, TextEdit) else ()
     ))
     for edit in edits:
         page = document[edit.page]
+        if isinstance(edit, LinkEdit):
+            for bounds in edit.boxes:
+                page.insert_link({"kind": pdf.LINK_URI, "from": pdf.Rect(bounds), "uri": edit.url})
+            continue
         if list(page.annots(types=(pdf.PDF_ANNOT_REDACT,))):
             raise ValueError("既存の墨消し注釈が付いたページでは本文を編集できません。")
         page.add_redact_annot(pdf.Rect(edit.erase), fill=False, cross_out=False)
@@ -378,6 +475,17 @@ def apply_highlights(source, page_marks):
                 else:
                     # set_info ignores empty content. Remove the PDF key to clear the comment.
                     source.xref_set_key(mark.xref, "Contents", "null")
+
+
+def apply_document_edits(document, marks):
+    for mark in marks:
+        if isinstance(mark, HighlightDeletion) and mark.xref is not None:
+            page = document[mark.page]
+            annotation = page.load_annot(mark.xref)
+            if annotation is None or annotation.type[0] != pdf.PDF_ANNOT_HIGHLIGHT:
+                raise ValueError("削除するハイライトが見つかりませんでした。")
+            page.delete_annot(annotation)
+    apply_text_edits(document, marks)
 
 
 def rasterize(source, output, page_marks, page_numbers=None):
@@ -442,7 +550,7 @@ def export_pdf(data, password, marks, destination, expected=None):
             temporary.write_bytes(data)
         else:
             with open_document(data, password) as source:
-                apply_text_edits(source, marks)
+                apply_document_edits(source, marks)
                 if redact:
                     with pdf.open() as output:
                         rasterize(source, output, page_marks)

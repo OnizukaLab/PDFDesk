@@ -5,7 +5,7 @@ import math
 import pymupdf as pdf
 from PIL import Image
 
-from pdf_document import apply_highlights, apply_text_edits, group_marks, open_document, rasterize
+from pdf_document import apply_document_edits, apply_highlights, group_marks, open_document, rasterize
 
 
 class PrintDialog(c.Structure):
@@ -154,7 +154,7 @@ def print_pdf(owner, data, password, marks, name, page_count, current_page):
     api = printer_api()
     try:
         with open_document(data, password) as source:
-            apply_text_edits(source, marks)
+            apply_document_edits(source, marks)
             dpi = 200 if source.permissions & pdf.PDF_PERM_PRINT_HQ else 150
             page_marks = group_marks(marks)
             if any(mark.tool == "墨消し" for mark in marks):

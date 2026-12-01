@@ -27,7 +27,8 @@ def ask_codex(executable, question, history, page_context, stop):
     if page_context is not None:
         payload["document_page"] = page_context
     mode = "Return the requested edit proposal as JSON." if page_context and page_context.get("edit_request") else (
-        "Reply conversationally in the user's language."
+        "Reply conversationally in the user's language. If asked to change the PDF, direct the user "
+        "to Edit Mode and the Propose Edits (編集案を作る) button with the original request."
     )
     prompt = (
         mode + " Work only with the request and "
