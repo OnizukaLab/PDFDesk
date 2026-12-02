@@ -1,5 +1,6 @@
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import replace
+from hashlib import sha256
 import math
 from multiprocessing import freeze_support
 import os
@@ -16,13 +17,16 @@ from PIL import Image, ImageTk
 from tkinterdnd2 import COPY, DND_FILES, REFUSE_DROP, TkinterDnD
 
 from ai_edits import parse_proposal, proposal_request
-from chat_history import ChatEntry, ChatPost, ChatSession, document_key, load_chat_session, save_chat_session
-from claude_code import CLAUDE_SUFFIXES, ask_claude, locate_claude
+from chat_history import (
+    ChatEntry, ChatPost, ChatSession, document_key, forget_pdf_thread, load_chat_session,
+    pdf_thread, save_chat_session, save_pdf_thread,
+)
+from claude_code import CLAUDE_SUFFIXES, ChatSessionUnavailable, ask_claude, locate_claude
 from codex_code import ask_codex, locate_codex
-from localization import LANGUAGES, load_language, save_language, translate
+from localization import LANGUAGES, load_language, save_language, settings_path, translate
 from pdf_document import (
     HIGHLIGHTS, HighlightComment, HighlightDeletion, HighlightNote, LinkEdit, Mark, TextEditBatch,
-    apply_document_edits, editable_lines, export_pdf, file_signature, group_marks, highlight_notes, is_web_url,
+    apply_document_edits, document_info_for_chat, editable_lines, export_pdf, file_signature, group_marks, highlight_notes, is_web_url,
     make_text_edit, open_document, page_links, page_text_for_chat, preview_highlights,
     search_document, select_page_text, selected_text_line, selection_lines, text_in_highlight, text_line_at,
     word_highlight_at,
@@ -881,14 +885,14 @@ class Editor:
         self.chat_input.bind("<Control-Return>", self.chat_action)
         self.chat_input.bind("<Shift-Return>", self.chat_action)
         self.bind_input_undo(self.chat_input)
-        self.attach_page = {service: tk.BooleanVar(master=self.root, value=True) for service in CHAT_SERVICES}
+        self.attach_pdf = {service: tk.BooleanVar(master=self.root, value=True) for service in CHAT_SERVICES}
         self.attach_button = tk.Checkbutton(
             composer,
-            variable=self.attach_page[self.chat_service],
+            variable=self.attach_pdf[self.chat_service],
             bg=PANEL, fg=INK, activebackground=PANEL, activeforeground=INK, selectcolor=BG,
             font=FONT, anchor="w",
         )
-        self.localized(self.attach_button, "表示ページのテキストを添付").pack(fill="x")
+        self.localized(self.attach_button, "PDF情報を添付").pack(fill="x")
         self.chat_status = tk.Label(composer, bg=PANEL, fg=MUTED, font=FONT,
                                     anchor="w", justify="left", wraplength=270)
         self.chat_status.pack(fill="x", pady=(3, 5))
@@ -923,7 +927,7 @@ class Editor:
         service = self.chat_service
         is_codex = service == "Codex"
         executable = self.codex if is_codex else self.claude
-        self.attach_button.configure(variable=self.attach_page[service])
+        self.attach_button.configure(variable=self.attach_pdf[service])
         running = self.chat_cancel is not None
         self.chat_send.configure(state="normal" if executable and not running else "disabled")
         can_edit = self.mode == "編集" and executable and not running and not self.exporting and self.document is not None
@@ -937,7 +941,7 @@ class Editor:
                             "{service} が見つかりません。CLI の導入後に {command} でログインしてください。",
                             service=service, command=command)
         else:
-            self.set_status(self.chat_status, "チェックがオンなら表示ページの本文も送ります。Shift+Enter で送信。")
+            self.set_status(self.chat_status, "PDF情報は同じ会話の最初に添付。Shift+Enter で送信。")
 
     def toggle_chat(self):
         if self.chat_panel.winfo_manager():
@@ -984,16 +988,16 @@ class Editor:
         self.set_chat_ready()
 
     def append_chat(self, session, service, speaker, contents, *,
-                    editing=None, reposted=False, attached_page=None, question=None):
-        post = ChatPost(speaker, contents, editing, reposted, attached_page)
+                    editing=None, reposted=False, attached_page=None, attached_pdf=None, question=None):
+        post = ChatPost(speaker, contents, editing, reposted, attached_page, attached_pdf)
         session.entries.append(ChatEntry(service, post, question))
         if session is self.chat_session and service == self.chat_service:
             self.display_chat(len(session.entries) - 1, post)
         self.persist_chat(session)
 
-    def persist_chat(self, session, *, destination=None, closing=False):
+    def persist_chat(self, session, *, destination=None, closing=False, preserve_threads=False):
         try:
-            save_chat_session(session, destination=destination)
+            save_chat_session(session, destination=destination, preserve_threads=preserve_threads)
         except (OSError, sqlite3.Error):
             if destination is not None and destination != session.key:
                 session.key = destination
@@ -1025,6 +1029,13 @@ class Editor:
             caption.append(self.tr("再送"))
         if post.attached_page is not None:
             caption.append(self.tr("{page} ページを添付", page=post.attached_page))
+        if post.attached_pdf is not None:
+            caption.append(self.tr({
+                "complete": "PDF情報を添付済み",
+                "partial": "PDF情報を一部添付",
+                "metadata": "PDFのファイル名とページ数を添付",
+                "continued": "前回のPDF情報を使用",
+            }[post.attached_pdf]))
         self.transcript.insert("end", " · ".join(caption) + "\n", "speaker")
         self.transcript.insert("end", post.text + "\n")
         if post.editing is not None:
@@ -1065,8 +1076,9 @@ class Editor:
         contents.edit_reset()
         self.bind_input_undo(contents)
         scrollbar.configure(command=contents.yview)
-        attach = tk.BooleanVar(master=dialog, value=self.attach_page[self.chat_service].get())
-        tk.Checkbutton(dialog, text=self.tr("現在の表示ページのテキストを添付"), variable=attach,
+        attach = tk.BooleanVar(master=dialog, value=self.attach_pdf[self.chat_service].get())
+        label = "表示ページの編集情報を添付" if post.editing else "PDF情報を添付"
+        tk.Checkbutton(dialog, text=self.tr(label), variable=attach,
                        bg=PANEL, fg=INK, activebackground=PANEL, activeforeground=INK,
                        selectcolor=BG, font=FONT).pack(anchor="w", pady=(6, 0))
         status = tk.Label(dialog, text="", bg=PANEL, fg=MUTED, font=FONT,
@@ -1108,7 +1120,7 @@ class Editor:
         self.send_chat()
         return "break"
 
-    def prepare_chat(self, question, attach):
+    def prepare_chat(self, question, include_pdf):
         question = question.strip()
         if not question:
             return None
@@ -1116,10 +1128,12 @@ class Editor:
             self.set_status(self.chat_status, "質問は12,000文字以内にしてください。")
             return None
         context = None
-        if attach and self.document is not None:
-            text = page_text_for_chat(self.document[self.index], self.marks).strip()
-            if text:
-                context = {"page": self.index + 1, "text": text[:12_000], "truncated": len(text) > 12_000}
+        if include_pdf:
+            try:
+                context = document_info_for_chat(self.document, self.path.name, self.index, self.marks)
+            except (ValueError, RuntimeError):
+                self.set_status(self.chat_status, "PDF情報を読み取れませんでした。")
+                return None
         return question, context
 
     def send_chat(self, *, editing=False, question=None, attach=None, reposted=False):
@@ -1132,8 +1146,22 @@ class Editor:
         if from_draft:
             question = self.chat_input.get("1.0", "end-1c")
         if attach is None:
-            attach = self.attach_page[service].get()
-        request = self.prepare_chat(question, attach)
+            attach = self.attach_pdf[service].get()
+        session = self.chat_session
+        thread = None
+        revision_marks = ()
+        include_pdf = attach and self.document is not None and not editing
+        if include_pdf and session.key is not None:
+            revision_marks = tuple(mark for mark in self.marks if mark.tool in ("編集", "墨消し"))
+            revision = sha256(repr(revision_marks).encode("utf-8")).hexdigest()
+            try:
+                session_id = pdf_thread(session.key, service, revision)
+            except (OSError, sqlite3.Error):
+                self.set_status(self.chat_status, "AIセッションの履歴を読み込めませんでした。")
+                return False
+            thread = (session.key, revision, session_id)
+            include_pdf = session_id is None
+        request = self.prepare_chat(question, include_pdf)
         if request is None:
             return False
         question, context = request
@@ -1150,7 +1178,7 @@ class Editor:
                 self.set_status(self.chat_status, "この PDF には編集の権限制限があります。")
                 return False
             if not attach:
-                self.set_status(self.chat_status, "編集案を作るにはページ本文の添付をオンにしてください。")
+                self.set_status(self.chat_status, "編集案を作るには添付をオンにしてください。")
                 return False
             proposal = self.prepare_edit_proposal()
             if proposal is None:
@@ -1161,19 +1189,32 @@ class Editor:
             if not proposal[3]:
                 context["linkable_text"] = page_text_for_chat(self.document[self.index], self.marks)[:12_000]
             model_question = proposal_request(question)
-        session = self.chat_session
+        attached_page = context["page"] if editing else None
+        attached_pdf = "continued" if thread and thread[2] else None
+        if context is not None and not editing:
+            attached_pdf = "partial" if context["truncated"] else "complete" if context["pages"] else "metadata"
         self.append_chat(session, service, "あなた", question, editing=editing, reposted=reposted,
-                         attached_page=context["page"] if context else None)
+                         attached_page=attached_page, attached_pdf=attached_pdf)
         if from_draft:
             self.chat_input.delete("1.0", "end")
             self.chat_input.edit_reset()
-        history = session.recent_history(service)
+        history = [] if attached_pdf == "continued" or any(
+            mark.tool == "墨消し" for mark in revision_marks
+        ) else session.recent_history(service)
+        session_options = {}
+        if thread:
+            session_options = {
+                "session_dir": settings_path().with_name("chat-workspace"),
+                "session_id": thread[2],
+                "current_page": self.index + 1,
+            }
         self.chat_cancel = Event()
         self.running_service = service
         self.running_chat_session = session
         self.set_chat_ready()
-        future = self.chat_executor.submit(ask, executable, model_question, history, context, self.chat_cancel)
-        self.root.after(100, self.finish_chat, future, session, service, question, proposal)
+        future = self.chat_executor.submit(ask, executable, model_question, history, context,
+                                           self.chat_cancel, **session_options)
+        self.root.after(100, self.finish_chat, future, session, service, question, proposal, thread)
         return True
 
     def prepare_edit_proposal(self):
@@ -1197,23 +1238,40 @@ class Editor:
         if self.chat_cancel is not None:
             self.chat_cancel.set()
 
-    def finish_chat(self, future, session, service, question, proposal):
+    def finish_chat(self, future, session, service, question, proposal, thread):
         if not future.done():
-            self.root.after(100, self.finish_chat, future, session, service, question, proposal)
+            self.root.after(100, self.finish_chat, future, session, service, question, proposal, thread)
             return
         self.chat_cancel = None
         self.running_service = None
         self.running_chat_session = None
         self.set_chat_ready()
         try:
-            answer = future.result()
+            result = future.result()
+        except ChatSessionUnavailable:
+            try:
+                forget_pdf_thread(thread[0], service, thread[2])
+            except (OSError, sqlite3.Error):
+                message = "AIセッションの履歴を保存できませんでした。"
+            else:
+                message = "AIセッションが見つかりません。再送するとPDF情報を添付し直します。"
+            self.append_chat(session, service, "接続エラー", self.tr(message))
         except (OSError, RuntimeError) as error:
             self.append_chat(session, service, "接続エラー", self.tr(str(error)))
         else:
-            if answer is None:
+            if result is None:
                 if self.chat_session is session and self.chat_service == service:
                     self.set_status(self.chat_status, "応答を停止しました。")
                 return
+            answer, session_id = result
+            if thread and session_id and session_id != thread[2]:
+                try:
+                    save_pdf_thread(thread[0], service, thread[1], session_id)
+                except (OSError, sqlite3.Error):
+                    if self.chat_session is session and self.chat_service == service:
+                        self.set_status(self.chat_status, "AIセッションの履歴を保存できませんでした。")
+            elif thread and not session_id and self.chat_session is session and self.chat_service == service:
+                self.set_status(self.chat_status, "AIセッションの履歴を保存できませんでした。")
             if proposal is not None:
                 answer = self.review_edit_proposal(service, answer, proposal)
             self.append_chat(session, service, service, answer, question=question)
@@ -1941,6 +1999,8 @@ class Editor:
             self.set_status(self.status, "保存できませんでした")
             self.notify(messagebox.showerror, "保存できませんでした", str(error))
         else:
+            preserve_threads = (self.path.name == destination.name and
+                                not any(mark.tool in ("編集", "墨消し") for mark in self.marks))
             if close_after:
                 if not redacted and self.chat_session.entries:
                     try:
@@ -1948,7 +2008,8 @@ class Editor:
                     except OSError:
                         self.notify(messagebox.showwarning, "AI チャット", "対話履歴を保存できませんでした。")
                     else:
-                        self.persist_chat(self.chat_session, destination=key, closing=True)
+                        self.persist_chat(self.chat_session, destination=key, closing=True,
+                                          preserve_threads=preserve_threads)
                 self.destroy_window()
                 return
             self.set_status(self.status, "保存しました · {name}", name=destination.name)
@@ -1971,7 +2032,7 @@ class Editor:
                 if redacted:
                     self.restore_chat(key, redacted=True)
                 else:
-                    self.persist_chat(self.chat_session, destination=key)
+                    self.persist_chat(self.chat_session, destination=key, preserve_threads=preserve_threads)
                 self.marks.clear()
                 self.selected_highlight = None
                 self.text_selection = None

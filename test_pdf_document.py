@@ -8,7 +8,8 @@ from PIL import Image
 
 from ai_edits import parse_proposal
 from pdf_document import (
-    HIGHLIGHTS, HighlightComment, HighlightDeletion, Mark, TextEditBatch, apply_text_edits, editable_lines,
+    HIGHLIGHTS, HighlightComment, HighlightDeletion, Mark, TextEditBatch, apply_text_edits,
+    document_info_for_chat, editable_lines,
     export_pdf, file_signature, highlight_notes,
     make_text_edit, page_text_for_chat, preview_highlights, search_document,
     select_page_text, selected_text_line, text_in_highlight, text_line_at, word_highlight_at,
@@ -214,6 +215,29 @@ class PdfExportTest(unittest.TestCase):
             self.assertIn("Visible", found[0][2])
             self.assertIn("Visible", page_text_for_chat(page, masks))
             self.assertNotIn("CONFIDENTIAL", page_text_for_chat(page, masks))
+
+    def test_pdf_chat_attachment_includes_other_pages_and_filters_redactions(self):
+        with pdf.open() as source:
+            source.new_page().insert_text((25, 50), "Opening text")
+            source.new_page().insert_text((25, 50), "Other page")
+            page = source[1]
+            page.insert_text((25, 80), "HIDDEN EXISTING")
+            page.add_redact_annot(page.search_for("EXISTING")[0])
+            marks = [Mark(1, "墨消し", (tuple(page.search_for("HIDDEN")[0]),))]
+            source.new_page()
+
+            info = document_info_for_chat(source, "sample.pdf", 1, marks)
+            self.assertEqual(info["filename"], "sample.pdf")
+            self.assertEqual(info["page_count"], 3)
+            self.assertEqual(info["current_page"], 2)
+            self.assertFalse(info["truncated"])
+            self.assertEqual(info["pages"], [{"page": 1, "text": "Opening text"},
+                                             {"page": 2, "text": "Other page"}])
+
+            for limit in ({"max_chars": 10}, {"max_pages": 1}):
+                partial = document_info_for_chat(source, "sample.pdf", 1, marks, **limit)
+                self.assertTrue(partial["truncated"])
+                self.assertEqual(partial["pages"], [{"page": 2, "text": "Other page"}])
 
     def test_overwrite_refuses_to_replace_externally_modified_file(self):
         with TemporaryDirectory() as folder:

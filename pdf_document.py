@@ -1,4 +1,5 @@
 from dataclasses import dataclass, replace
+from itertools import chain, islice
 import math
 import os
 from pathlib import Path
@@ -171,9 +172,28 @@ def search_document(document, phrase, marks=()):
 
 
 def page_text_for_chat(page, marks):
-    masks = [pdf.Rect(box) for mark in marks if mark.page == page.number and mark.tool == "墨消し"
-             for box in mark.boxes]
-    return extract_text(page, masks)
+    return extract_text(page, highlight_redaction_masks(page, marks))
+
+
+def document_info_for_chat(document, filename, current_page, marks, *, max_chars=48_000, max_pages=120):
+    page_count = document.page_count
+    order = chain((current_page,), range(current_page), range(current_page + 1, page_count))
+    pages = []
+    remaining = max_chars
+    truncated = page_count > max_pages
+    for index in islice(order, max_pages):
+        text = page_text_for_chat(document[index], marks).strip()
+        if not text:
+            continue
+        if remaining == 0:
+            truncated = True
+            break
+        truncated |= len(text) > remaining
+        pages.append({"page": index + 1, "text": text[:remaining]})
+        remaining -= min(remaining, len(text))
+    pages.sort(key=lambda entry: entry["page"])
+    return {"filename": filename, "page_count": page_count, "current_page": current_page + 1,
+            "pages": pages, "truncated": truncated}
 
 
 def text_in_highlight(page, boxes, marks):
