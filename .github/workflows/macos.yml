@@ -32,7 +32,10 @@ jobs:
         run: |
           set -euo pipefail
           windows_only=false
-          if [[ "$GITHUB_EVENT_NAME" == push ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+          release_scope="$(git log -1 --format='%(trailers:key=PDFDesk-Release,valueonly)' HEAD)"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$release_scope" == windows ]]; then
+            windows_only=true
+          elif [[ "$GITHUB_EVENT_NAME" == push ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             changed="$(git diff --name-only "$BEFORE" HEAD)"
             if grep -Fxq 'installer.iss' <<< "$changed" &&
                ! grep -Evq '^(installer\.iss|README\.md|\.github/workflows/macos\.yml)$' <<< "$changed"; then
@@ -175,6 +178,7 @@ jobs:
           {
             echo '## 0.1.12 更新'
             echo
+            echo '- Windows 版では、色付きハイライトがドラッグ中から各行の文字に沿って表示され、検索欄や AI チャットからも Ctrl+S で保存できます。'
             echo '- Windows のセットアップで PDFDesk を PDF の「プログラムから開く」に登録します。完了画面から Windows の既定アプリの設定も開けます。'
             echo '- AIチャットのプルダウンで ChatGPT と Claude を切り替えられます。'
             echo '- ハイライトの右クリックメニューから「LLMに用語を質問」を選べます。'
