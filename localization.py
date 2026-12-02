@@ -155,7 +155,9 @@ TRANSLATIONS = {
     ),
     "文字をドラッグして選択し、Ctrl+C でコピー": ("Drag to select text, then press Ctrl+C to copy.", "拖选文本，然后按 Ctrl+C 复制。"),
     "編集する本文の行をダブルクリック": ("Double-click a line of text to edit it", "双击要编辑的文本行"),
-    "{color}でハイライトする範囲をドラッグ": ("Drag to highlight in {color}", "拖选要以{color}高亮的范围"),
+    "文字の上からドラッグして{color}でハイライト": (
+        "Start dragging on text to highlight in {color}", "从文字上开始拖动，以{color}高亮",
+    ),
     "黄": ("yellow", "黄色"),
     "緑": ("green", "绿色"),
     "青": ("blue", "蓝色"),
@@ -232,7 +234,9 @@ TRANSLATIONS = {
         "Ctrl+V / Ctrl+B   Next / previous page in the PDF view", "Ctrl+V / Ctrl+B   PDF 视图中跳转至下一页／上一页",
     ),
     "Ctrl+クリック   Web リンクを開く": ("Ctrl+click   Open web link", "Ctrl+单击   打开网页链接"),
-    "色か墨消しを選び、範囲をドラッグ": ("Choose a color or Redact, then drag over the area", "选择颜色或涂黑，然后拖选范围"),
+    "ハイライトの色を選び、文字の上からドラッグ": (
+        "Choose a highlight color and start dragging on text", "选择高亮颜色，然后从文字上开始拖动",
+    ),
     "ハイライトを右クリックしてコメント入力や用語の質問": (
         "Right-click a highlight to edit its comment or ask about the term", "右键点击高亮以编辑评论或查询术语",
     ),

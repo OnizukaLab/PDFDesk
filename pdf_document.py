@@ -101,26 +101,6 @@ def open_document(data, password=None):
     return document
 
 
-def highlight_boxes(page, selection):
-    flags = pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES
-    transform = page.rotation_matrix
-    boxes = []
-    for block in page.get_text("rawdict", flags=flags)["blocks"]:
-        for line in block.get("lines", ()):
-            line_box = pdf.Rect()
-            for span in line["spans"]:
-                for char in span["chars"]:
-                    if char["c"].isspace():
-                        continue
-                    bounds = pdf.Rect(char["bbox"]) * transform
-                    center = (bounds.tl + bounds.br) / 2
-                    if center in selection:
-                        line_box |= bounds
-            if not line_box.is_empty:
-                boxes.append(tuple(line_box & page.rect))
-    return tuple(boxes) or (tuple(selection),)
-
-
 def add_highlight(page, mark, transform):
     rectangles = [pdf.Rect(box) * transform for box in mark.boxes]
     annot = page.add_highlight_annot(rectangles)

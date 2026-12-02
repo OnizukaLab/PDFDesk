@@ -22,7 +22,7 @@ from codex_code import ask_codex, locate_codex
 from localization import LANGUAGES, load_language, save_language, translate
 from pdf_document import (
     HIGHLIGHTS, HighlightComment, HighlightDeletion, HighlightNote, LinkEdit, Mark, TextEditBatch,
-    apply_document_edits, editable_lines, export_pdf, file_signature, group_marks, highlight_boxes, highlight_notes, is_web_url,
+    apply_document_edits, editable_lines, export_pdf, file_signature, group_marks, highlight_notes, is_web_url,
     make_text_edit, open_document, page_links, page_text_for_chat, preview_highlights,
     search_document, select_page_text, selected_text_line, selection_lines, text_in_highlight, text_line_at,
     word_highlight_at,
@@ -293,11 +293,9 @@ class Editor:
                 target.drop_target_register(DND_FILES)
                 target.dnd_bind("<<Drop>>", self.open_dropped_files)
         self.root.bind("<Control-o>", lambda _e: self.pick_file())
-        self.root.bind("<Control-s>", lambda _e: self.save())
         self.root.bind("<Control-Shift-S>", lambda _e: self.save_as())
         if sys.platform == "darwin":
             self.root.bind("<Command-o>", lambda _e: self.pick_file())
-            self.root.bind("<Command-s>", lambda _e: self.save())
             self.root.bind("<Command-Shift-S>", lambda _e: self.save_as())
             self.root.bind("<Command-f>", self.open_search)
             self.root.bind("<Command-z>", lambda _e: self.undo())
@@ -305,8 +303,10 @@ class Editor:
             self.root.createcommand("::tk::mac::Quit", self.close)
         for target in (self.root, self.page_entry, self.search_entry, self.chat_input, self.transcript,
                        self.results, self.comment_list, self.comment_detail):
+            target.bind("<Control-s>", self.save_shortcut)
             target.bind("<Control-p>", self.print_shortcut)
             if sys.platform == "darwin":
+                target.bind("<Command-s>", self.save_shortcut)
                 target.bind("<Command-p>", self.print_shortcut)
         self.root.bind("<Control-f>", self.open_search)
         self.root.bind("<Control-v>", lambda event: self.page_shortcut(event, 1))
@@ -329,10 +329,15 @@ class Editor:
         self.print_document()
         return "break"
 
+    def save_shortcut(self, _event):
+        self.save()
+        return "break"
+
     def show_shortcuts(self):
         mode_shortcuts = {
             "コメント": (
-                "色か墨消しを選び、範囲をドラッグ",
+                "ハイライトの色を選び、文字の上からドラッグ",
+                "墨消ししたい範囲をドラッグ",
                 "単語をダブルクリックしてハイライト",
                 "ハイライトを右クリックしてコメント入力や用語の質問",
                 "Delete   選択したハイライトを削除",
@@ -1342,6 +1347,8 @@ class Editor:
         for key, button in self.tool_buttons.items():
             button.configure(bg="#334967" if key == name else PANEL)
         cursor = {"移動": "fleur", "編集": "xterm", "テキスト選択": "xterm"}.get(name, "crosshair")
+        if name in HIGHLIGHTS:
+            cursor = "xterm"
         self.canvas.configure(cursor=cursor)
         if self.exporting:
             return
@@ -1355,7 +1362,7 @@ class Editor:
         elif name == "編集":
             hint = "編集する本文の行をダブルクリック"
         else:
-            self.set_status(self.status, "{color}でハイライトする範囲をドラッグ", labels={"color": name})
+            self.set_status(self.status, "文字の上からドラッグして{color}でハイライト", labels={"color": name})
             return
         self.set_status(self.status, hint)
 
@@ -1532,7 +1539,7 @@ class Editor:
             self.drag = "pan"
         elif self.tool != "編集":
             self.drag = self.point_at(event)
-            if self.tool == "テキスト選択" and self.drag is not None:
+            if self.drag is not None and (self.tool == "テキスト選択" or self.tool in HIGHLIGHTS):
                 self.drag_text_lines = selection_lines(self.document[self.index])
                 if self.text_selection is not None:
                     self.text_selection = None
@@ -1634,12 +1641,16 @@ class Editor:
             return
         x, y = self.point_at(event, clamp=True)
         self.canvas.delete("drag")
-        if self.tool == "テキスト選択":
-            _, boxes = select_page_text(self.document[self.index], self.drag, (x, y), self.marks,
-                                        text_start_only=True, lines=self.drag_text_lines)
-            for x0, y0, x1, y1 in boxes:
-                self.canvas.create_rectangle(*self.to_canvas(x0, y0), *self.to_canvas(x1, y1),
-                                             fill=ACCENT, outline="", stipple="gray25", tags="drag")
+        if self.drag_text_lines is not None:
+            if math.dist(self.drag, (x, y)) * self.render_scale < 3:
+                return
+            text, boxes = select_page_text(self.document[self.index], self.drag, (x, y), self.marks,
+                                           text_start_only=True, lines=self.drag_text_lines)
+            if text:
+                color = HIGHLIGHTS[self.tool][0] if self.tool in HIGHLIGHTS else ACCENT
+                for x0, y0, x1, y1 in boxes:
+                    self.canvas.create_rectangle(*self.to_canvas(x0, y0), *self.to_canvas(x1, y1),
+                                                 fill=color, outline="", stipple="gray25", tags="drag")
             return
         coordinates = (*self.to_canvas(*self.drag), *self.to_canvas(x, y))
         self.canvas.create_rectangle(*coordinates, outline=ACCENT, dash=(3, 2), width=2, tags="drag")
@@ -1664,14 +1675,21 @@ class Editor:
             return
         if not isinstance(start, tuple):
             return
-        x, y = self.point_at(event, clamp=True)
-        if self.tool == "テキスト選択":
-            self.text_selection = None
-            if math.dist(start, (x, y)) * self.render_scale >= 3:
-                page = self.document[self.index]
-                text, boxes = select_page_text(page, start, (x, y), self.marks, text_start_only=True, lines=lines)
+        end = self.point_at(event, clamp=True)
+        if lines is not None:
+            text, boxes = "", ()
+            moved = math.dist(start, end) * self.render_scale >= 3
+            if moved:
+                text, boxes = select_page_text(self.document[self.index], start, end, self.marks,
+                                               text_start_only=True, lines=lines)
+            if self.tool in HIGHLIGHTS:
                 if text:
-                    self.text_selection = self.index, text, boxes, (start, (x, y))
+                    self.add_highlight(self.tool, boxes)
+                return
+            self.text_selection = None
+            if moved:
+                if text:
+                    self.text_selection = self.index, text, boxes, (start, end)
                     suffix = "「選択した文字を変更」で置換" if self.mode == "編集" else "Ctrl+C でコピー"
                     self.set_status(self.status, "{count:,} 文字を選択 · {action}",
                                     count=len(text), labels={"action": suffix})
@@ -1680,21 +1698,12 @@ class Editor:
             self.paint_marks()
             self.update_controls()
             return
-        selection = pdf.Rect(*start, x, y).normalize()
-        if self.mode != "コメント":
+        if self.mode != "コメント" or self.tool != "墨消し":
             return
-        page = self.document[self.index]
-        boxes = ()
-        if self.tool in HIGHLIGHTS:
-            _, boxes = select_page_text(page, start, (x, y), self.marks, text_start_only=True)
-        if not boxes:
-            if min(selection.width, selection.height) * self.render_scale < 3:
-                return
-            boxes = (tuple(selection),) if self.tool == "墨消し" else highlight_boxes(page, selection)
-        if self.tool in HIGHLIGHTS:
-            self.add_highlight(self.tool, boxes)
+        selection = pdf.Rect(*start, *end).normalize()
+        if min(selection.width, selection.height) * self.render_scale < 3:
             return
-        self.marks.append(Mark(self.index, self.tool, boxes))
+        self.marks.append(Mark(self.index, self.tool, (tuple(selection),)))
         if self.text_selection and self.text_selection[0] == self.index:
             self.text_selection = None
         if self.search_phrase:

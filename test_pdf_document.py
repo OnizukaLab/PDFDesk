@@ -9,7 +9,7 @@ from PIL import Image
 from ai_edits import parse_proposal
 from pdf_document import (
     HIGHLIGHTS, HighlightComment, HighlightDeletion, Mark, TextEditBatch, apply_text_edits, editable_lines,
-    export_pdf, file_signature, highlight_boxes, highlight_notes,
+    export_pdf, file_signature, highlight_notes,
     make_text_edit, page_text_for_chat, preview_highlights, search_document,
     select_page_text, selected_text_line, text_in_highlight, text_line_at, word_highlight_at,
 )
@@ -179,7 +179,8 @@ class PdfExportTest(unittest.TestCase):
         with pdf.open() as source:
             page = source.new_page()
             page.insert_text((30, 60), "一二三四", fontname="japan", fontsize=16)
-            boxes = highlight_boxes(page, pdf.Rect(47, 44, 61, 66))
+            text, boxes = select_page_text(page, (48, 55), (60, 55), (), text_start_only=True)
+            self.assertEqual(text, "二")
             self.assertEqual(len(boxes), 1)
             self.assertAlmostEqual(boxes[0][0], 46, places=1)
             self.assertAlmostEqual(boxes[0][2], 62, places=1)
