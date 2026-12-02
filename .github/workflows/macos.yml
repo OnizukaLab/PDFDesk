@@ -19,7 +19,7 @@ jobs:
   plan:
     runs-on: ubuntu-latest
     outputs:
-      windows-only: ${{ steps.scope.outputs.windows-only }}
+      platform: ${{ steps.scope.outputs.platform }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -31,22 +31,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          windows_only=false
+          platform=all
           release_scope="$(git log -1 --format='%(trailers:key=PDFDesk-Release,valueonly)' HEAD)"
-          if [[ "$GITHUB_EVENT_NAME" == push && "$release_scope" == windows ]]; then
-            windows_only=true
+          if [[ "$GITHUB_EVENT_NAME" == push && ( "$release_scope" == windows || "$release_scope" == macos ) ]]; then
+            platform="$release_scope"
           elif [[ "$GITHUB_EVENT_NAME" == push ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
             changed="$(git diff --name-only "$BEFORE" HEAD)"
             if grep -Fxq 'installer.iss' <<< "$changed" &&
                ! grep -Evq '^(installer\.iss|README\.md|\.github/workflows/macos\.yml)$' <<< "$changed"; then
-              windows_only=true
+              platform=windows
             fi
           fi
-          echo "windows-only=$windows_only" >> "$GITHUB_OUTPUT"
+          echo "platform=$platform" >> "$GITHUB_OUTPUT"
 
   build:
     needs: plan
-    if: needs.plan.outputs.windows-only != 'true'
+    if: needs.plan.outputs.platform != 'windows'
     strategy:
       fail-fast: false
       matrix:
@@ -76,6 +76,8 @@ jobs:
           if-no-files-found: error
 
   windows:
+    needs: plan
+    if: needs.plan.outputs.platform != 'macos'
     runs-on: windows-2025
     timeout-minutes: 20
     steps:
@@ -109,14 +111,17 @@ jobs:
 
   publish:
     needs: [plan, build, windows]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.windows.result == 'success' && (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.plan.outputs.windows-only == 'true')) }}
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.plan.result == 'success'
+          && (needs.plan.outputs.platform == 'macos' || needs.windows.result == 'success')
+          && (needs.plan.outputs.platform == 'windows' || needs.build.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      WINDOWS_ONLY: ${{ needs.plan.outputs.windows-only }}
+      PLATFORM: ${{ needs.plan.outputs.platform }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -149,10 +154,15 @@ jobs:
             PDFDesk-0.1.12-macOS-x86_64.dmg
           )
           updates=("${files[@]}")
-          if [[ "$WINDOWS_ONLY" == true ]]; then
-            updates=("${files[0]}")
-            mac_source="$(sed -nE '/^(macOS 版の)?ビルド元の\[コミット / { s/^(macOS 版の)?/macOS 版の/; p; q; }' previous-assets/release-notes.md)"
-            test -n "$mac_source"
+          case "$PLATFORM" in
+            windows) updates=("${files[0]}"); updated_platform=Windows; previous_platform=macOS ;;
+            macos) updates=("${files[@]:1}"); updated_platform=macOS; previous_platform=Windows ;;
+            all) updated_platform='' ;;
+            *) exit 1 ;;
+          esac
+          if [[ -n "$updated_platform" ]]; then
+            previous_source="$(sed -nE "/^(${previous_platform} 版の)?ビルド元の\\[コミット / { s/^(${previous_platform} 版の)?/${previous_platform} 版の/; p; q; }" previous-assets/release-notes.md)"
+            test -n "$previous_source"
           fi
           for name in "${updates[@]}"; do
             test -s "installers/$name"
@@ -178,7 +188,7 @@ jobs:
           {
             echo '## 0.1.12 更新'
             echo
-            echo '- Windows 版では、色付きハイライトがドラッグ中から各行の文字に沿って表示され、検索欄や AI チャットからも Ctrl+S で保存できます。'
+            echo '- 色付きハイライトがドラッグ中から各行の文字に沿って表示されます。検索欄や AI チャットからも Ctrl+S（macOS は ⌘S も可）で保存できます。'
             echo '- Windows のセットアップで PDFDesk を PDF の「プログラムから開く」に登録します。完了画面から Windows の既定アプリの設定も開けます。'
             echo '- AIチャットのプルダウンで ChatGPT と Claude を切り替えられます。'
             echo '- ハイライトの右クリックメニューから「LLMに用語を質問」を選べます。'
@@ -186,12 +196,12 @@ jobs:
             echo '- ハイライトのコピーと、検索欄・チャット入力欄の取り消しを修正しました。'
             echo '- テキスト選択はドラッグ中から文字の位置に沿って表示されます。'
             echo
-            if [[ "$WINDOWS_ONLY" == true ]]; then
-              printf 'Windows 版の'
+            if [[ -n "$updated_platform" ]]; then
+              printf '%s 版の' "$updated_platform"
             fi
             printf 'ビルド元の[コミット %s](https://github.com/%s/commit/%s)\n\n' "${GITHUB_SHA:0:7}" "$GH_REPO" "$GITHUB_SHA"
-            if [[ "$WINDOWS_ONLY" == true ]]; then
-              printf '%s\n\n' "$mac_source"
+            if [[ -n "$updated_platform" ]]; then
+              printf '%s\n\n' "$previous_source"
             fi
             echo '**インストーラーの SHA-256**'
             echo
