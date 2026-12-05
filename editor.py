@@ -1,5 +1,6 @@
+from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 import math
 from multiprocessing import freeze_support
@@ -9,7 +10,7 @@ import sqlite3
 import sys
 from threading import Event
 import tkinter as tk
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, font as tkfont, messagebox, simpledialog, ttk
 import webbrowser
 
 import pymupdf as pdf
@@ -23,13 +24,13 @@ from chat_history import (
 )
 from claude_code import CLAUDE_SUFFIXES, ChatSessionUnavailable, ask_claude, locate_claude
 from codex_code import ask_codex, locate_codex
-from localization import LANGUAGES, load_language, save_language, settings_path, translate
+from localization import LANGUAGES, load_language, load_settings, save_language, save_setting, settings_path, translate
 from pdf_document import (
-    HIGHLIGHTS, HighlightComment, HighlightDeletion, HighlightNote, LinkEdit, Mark, TextEditBatch,
+    HIGHLIGHTS, HighlightColor, HighlightComment, HighlightDeletion, HighlightNote, LinkEdit, Mark, TextEditBatch,
     apply_document_edits, document_info_for_chat, editable_lines, export_pdf, file_signature, group_marks, highlight_notes, is_web_url,
     make_text_edit, open_document, page_links, page_text_for_chat, preview_highlights,
     search_document, select_page_text, selected_text_line, selection_lines, text_in_highlight, text_line_at,
-    word_highlight_at,
+    text_near_point, word_highlight_at,
 )
 from version import APP_VERSION
 
@@ -46,11 +47,23 @@ INK = "#edf2fb"
 MUTED = "#adbbd0"
 ACCENT = "#60a5fa"
 FONT = ("Yu Gothic UI", 10)
+EDITOR_FONT_SIZES = (9, 10, 11, 12, 14, 16, 18, 20, 22, 24)
 LEFT_PANE_MIN = 180
 PDF_PANE_MIN = 220
 CHAT_PANE_MIN = 235
 PANE_DIVIDER_WIDTH = 7
 CHAT_SERVICES = {"Codex": "ChatGPT", "Claude Code": "Claude"}
+PAGE_MARGIN = 24
+PAGE_GAP = 18
+
+
+@dataclass(frozen=True)
+class PageLayout:
+    x: float
+    y: float
+    width: int
+    height: int
+    scale: float
 
 
 class Editor:
@@ -59,6 +72,17 @@ class Editor:
         self.language = load_language()
         self.localized_widgets = {}
         self.status_messages = {}
+        settings = load_settings(settings_path())
+        self.editor_font_sizes = {}
+        self.editor_fonts = {}
+        for kind in ("comment", "chat"):
+            size = settings.get(f"{kind}_font_size")
+            if type(size) is not int or size not in EDITOR_FONT_SIZES:
+                size = FONT[1]
+            self.editor_font_sizes[kind] = tk.IntVar(master=root, value=size)
+            self.editor_fonts[kind] = tkfont.Font(root=root, family=FONT[0], size=size)
+        self.chat_speaker_font = tkfont.Font(root=root, family=FONT[0], weight="bold",
+                                            size=self.editor_font_sizes["chat"].get() + 1)
         self.root.title(self.tr("PDF デスク"))
         self.root.geometry("1180x840")
         self.root.minsize(780, 520)
@@ -78,9 +102,11 @@ class Editor:
         self.selected_highlight = None
         self.comment_notes = []
         self.text_selection = None
-        self.image = None
-        self.base_image = None
-        self.page_image = None
+        self.geometry_document = None
+        self.page_sizes = ()
+        self.page_layout = []
+        self.page_tops = []
+        self.page_rasters = {}
         self.image_size = None
         self.origin = (0, 0)
         self.mode = "コメント"
@@ -155,6 +181,28 @@ class Editor:
         button.pack(side="left", padx=2)
         return self.localized(button, label)
 
+    def font_size_picker(self, parent, kind):
+        controls = tk.Frame(parent, bg=PANEL)
+        label = tk.Label(controls, bg=PANEL, fg=MUTED, font=FONT)
+        self.localized(label, "文字サイズ").pack(side="left", padx=(0, 4))
+        choice = ttk.Combobox(controls, width=3, state="readonly", values=EDITOR_FONT_SIZES,
+                              textvariable=self.editor_font_sizes[kind])
+        choice.pack(side="left")
+
+        def apply_size(_event):
+            size = self.editor_font_sizes[kind].get()
+            self.editor_fonts[kind].configure(size=size)
+            if kind == "chat":
+                self.chat_speaker_font.configure(size=size + 1)
+            try:
+                save_setting(f"{kind}_font_size", size)
+            except OSError as error:
+                messagebox.showerror(self.tr("文字サイズの設定を保存できませんでした"),
+                                     str(error), parent=parent.winfo_toplevel())
+
+        choice.bind("<<ComboboxSelected>>", apply_size)
+        return controls
+
     def build(self):
         top = tk.Frame(self.root, bg=BG, padx=18, pady=12)
         top.pack(fill="x")
@@ -221,7 +269,7 @@ class Editor:
         highlight_label = tk.Label(self.comment_tools, fg=MUTED, bg=PANEL, font=FONT)
         self.localized(highlight_label, "ハイライト").pack(side="left", padx=(8, 3))
         for name, (color, _) in HIGHLIGHTS.items():
-            button = self.button(self.comment_tools, f"● {name}", lambda name=name: self.choose_tool(name))
+            button = self.button(self.comment_tools, f"● {name}", lambda name=name: self.apply_highlight_color(name))
             button.configure(fg=color)
             self.tool_buttons[name] = button
         self.tool_buttons["墨消し"] = self.button(self.comment_tools, "▰ 墨消し", lambda: self.choose_tool("墨消し"))
@@ -269,7 +317,7 @@ class Editor:
         view.grid(row=0, column=2, sticky="nsew")
         view.grid_columnconfigure(0, weight=1)
         view.grid_rowconfigure(0, weight=1)
-        self.canvas = tk.Canvas(view, bg=BG, highlightthickness=0)
+        self.canvas = tk.Canvas(view, bg=BG, highlightthickness=0, yscrollincrement=1)
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.vertical = ttk.Scrollbar(view, orient="vertical", command=self.vertical_scrollbar)
         self.vertical.grid(row=0, column=1, sticky="ns")
@@ -285,6 +333,7 @@ class Editor:
         self.canvas.bind("<ButtonRelease-3>", self.right_click_highlight)
         if sys.platform == "darwin":
             self.canvas.bind("<ButtonRelease-2>", self.right_click_highlight)
+            self.canvas.bind("<Command-v>", self.paste_highlight_comment)
             self.canvas.bind("<Command-c>", self.copy_selection)
         self.selection_menu = tk.Menu(self.canvas, tearoff=False)
         self.canvas.bind("<MouseWheel>", self.scroll)
@@ -313,7 +362,7 @@ class Editor:
                 target.bind("<Command-s>", self.save_shortcut)
                 target.bind("<Command-p>", self.print_shortcut)
         self.root.bind("<Control-f>", self.open_search)
-        self.root.bind("<Control-v>", lambda event: self.page_shortcut(event, 1))
+        self.root.bind("<Control-v>", self.paste_or_next_page)
         self.root.bind("<Control-b>", lambda event: self.page_shortcut(event, -1))
         self.root.bind("<F3>", lambda _e: self.next_hit(1))
         self.root.bind("<Shift-F3>", lambda _e: self.next_hit(-1))
@@ -341,11 +390,13 @@ class Editor:
         mode_shortcuts = {
             "コメント": (
                 "ハイライトの色を選び、文字の上からドラッグ",
+                "移動中に文字の近くをダブルクリックしてテキスト選択に切り替え",
                 "墨消ししたい範囲をドラッグ",
                 "単語をダブルクリックしてハイライト",
                 "ハイライトを右クリックしてコメント入力や用語の質問",
                 "Delete   選択したハイライトを削除",
-                "Shift+Enter   入力したコメントを適用",
+                "Enter   入力したコメントを適用",
+                "Ctrl+V   選択したハイライトにコメントを貼り付け",
                 "「コメント一覧」の項目を選ぶと該当箇所へ移動",
             ),
             "編集": ("選んだ文字を「選択した文字を変更」で置換",),
@@ -356,9 +407,10 @@ class Editor:
             "F3 / Shift+F3   次／前の検索結果",
             "Ctrl+C   選択した文字やハイライトをコピー",
             "Ctrl+V   チャット欄に貼り付け",
-            "Ctrl+V / Ctrl+B   PDF 表示で次／前のページ",
+            "Ctrl+V（ハイライト未選択時） / Ctrl+B   次／前のページ",
             "Ctrl+クリック   Web リンクを開く",
-            "Shift+Enter / Ctrl+Enter   チャット送信",
+            "Enter   チャット送信",
+            "Shift+Enter   コメント・チャットで改行",
             "Ctrl+P   印刷",
             "Ctrl++ / Ctrl+− / Ctrl+0   拡大／縮小／全体表示",
             "Page Up / Page Down   上下スクロール",
@@ -610,8 +662,10 @@ class Editor:
         self.comment_list.bind("<<ListboxSelect>>", self.jump_to_comment)
         self.comment_list.bind("<Delete>", self.delete_selected_highlight)
         self.comment_list.bind("<Control-c>", self.copy_selection)
+        self.comment_list.bind("<Control-v>", self.paste_highlight_comment)
         if sys.platform == "darwin":
             self.comment_list.bind("<Command-c>", self.copy_selection)
+            self.comment_list.bind("<Command-v>", self.paste_highlight_comment)
         details = tk.Frame(self.comments_panel, bg=BG)
         details.pack(fill="x", pady=(6, 0))
         detail_scroll = ttk.Scrollbar(details, orient="vertical")
@@ -621,6 +675,9 @@ class Editor:
             relief="flat", padx=5, pady=5, state="disabled", yscrollcommand=detail_scroll.set,
         )
         self.comment_detail.pack(side="left", fill="x", expand=True)
+        self.comment_detail.bind("<Control-v>", self.paste_highlight_comment)
+        if sys.platform == "darwin":
+            self.comment_detail.bind("<Command-v>", self.paste_highlight_comment)
         detail_scroll.configure(command=self.comment_detail.yview)
 
     def toggle_comments(self):
@@ -710,7 +767,7 @@ class Editor:
                      if any(position in pdf.Rect(box) for box in note.boxes)), None)
 
     def right_click_highlight(self, event):
-        if self.exporting or self.document is None or self.image_size is None:
+        if self.exporting or not self.activate_page_at(event):
             return
         point = self.point_at(event)
         if point is None:
@@ -719,12 +776,15 @@ class Editor:
         selection = self.text_selection
         if selection and selection[0] == self.index and any(pdf.Point(point) in pdf.Rect(box) for box in selection[2]):
             boxes = selection[2]
+            if note is None or note.boxes != boxes:
+                color = self.tool if self.tool in HIGHLIGHTS else "黄"
+                note = HighlightNote(self.index, boxes, "", color=color)
         elif note is not None:
             boxes = note.boxes
         else:
             return
         self.canvas.focus_set()
-        if note is not None and self.mode == "コメント":
+        if self.mode == "コメント" and (note.xref is not None or note.mark_index is not None):
             self.select_highlight(note)
         excerpt = text_in_highlight(self.document[self.index], boxes, self.marks)
         menu = self.selection_menu
@@ -733,9 +793,10 @@ class Editor:
             label=self.tr("LLMに用語を質問"),
             command=lambda: self.ask_about_selection(excerpt), state="normal" if excerpt else "disabled",
         )
-        if note is not None and self.mode == "コメント":
-            menu.add_command(label=self.tr("コメント入力…"), command=self.edit_highlight_comment,
-                             state="normal" if self.can_edit_comment() else "disabled")
+        if self.mode == "コメント":
+            menu.add_command(label=self.tr("コメント入力…"),
+                             command=lambda: self.edit_highlight_comment(note=note, anchor=(event.x_root, event.y_root)),
+                             state="normal" if self.can_edit_comment(note) else "disabled")
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -751,27 +812,45 @@ class Editor:
     def paint_comment_selection(self):
         self.canvas.delete("comment_selection")
         note = self.selected_highlight
-        if note and self.mode == "コメント" and note.page == self.index and self.image_size is not None:
+        if note and self.mode == "コメント" and note.page in self.page_rasters:
             for x0, y0, x1, y1 in note.boxes:
                 self.canvas.create_rectangle(
-                    *self.to_canvas(x0, y0), *self.to_canvas(x1, y1),
+                    *self.to_canvas(x0, y0, note.page), *self.to_canvas(x1, y1, note.page),
                     outline=ACCENT, dash=(3, 2), width=2, tags="comment_selection",
                 )
 
-    def edit_highlight_comment(self):
-        note = self.selected_highlight
-        if not self.can_edit_comment():
+    def paste_highlight_comment(self, _event):
+        if self.can_edit_comment():
+            self.edit_highlight_comment(paste=True)
+            return "break"
+
+    def paste_or_next_page(self, event):
+        if event.widget in (self.root, self.canvas):
+            return self.paste_highlight_comment(event) or self.page_shortcut(event, 1)
+
+    def edit_highlight_comment(self, *, note=None, anchor=None, paste=False):
+        if note is None:
+            note = self.selected_highlight
+        if not self.can_edit_comment(note):
             return
         dialog = tk.Toplevel(self.root, bg=PANEL, padx=12, pady=12)
+        dialog.withdraw()
         dialog.title(self.tr("ハイライトのコメント"))
-        dialog.transient(self.root)
-        label = tk.Label(dialog, text=self.tr("Shift+Enter で適用します。空欄のまま適用するとコメントを削除します。"),
+        if sys.platform == "win32":
+            # XKeymacs uses an owned foreground window to select its dialog keymap.
+            # Keep this window unowned while retaining the modal Tk grab.
+            dialog.attributes("-toolwindow", True)
+        else:
+            dialog.transient(self.root)
+        self.font_size_picker(dialog, "comment").pack(anchor="e", pady=(0, 5))
+        label = tk.Label(dialog, text=self.tr("Enter で適用、Shift+Enter で改行。空欄で適用するとコメントを削除します。"),
                          bg=PANEL, fg=INK, font=FONT, wraplength=460, justify="left")
         label.pack(anchor="w")
         text = tk.Text(dialog, width=56, height=6, wrap="word", bg=BG, fg=INK,
-                       insertbackground=INK, font=FONT, padx=6, pady=6, undo=True)
+                       insertbackground=INK, font=self.editor_fonts["comment"], padx=6, pady=6, undo=True)
         text.pack(fill="both", expand=True, pady=8)
         text.insert("1.0", note.text)
+        text.edit_reset()
         controls = tk.Frame(dialog, bg=PANEL)
         controls.pack(anchor="e")
 
@@ -784,16 +863,42 @@ class Editor:
 
         self.button(controls, "キャンセル", dialog.destroy)
         self.button(controls, "適用", apply)
-        text.bind("<Shift-Return>", apply)
-        text.bind("<Control-Return>", apply)
+        self.bind_text_editor(text, apply, dialog=dialog)
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        self.position_comment_dialog(dialog, note, anchor)
+        dialog.deiconify()
         dialog.wait_visibility()
         dialog.grab_set()
-        text.focus_set()
+        text.focus_force()
+        if paste:
+            text.mark_set("insert", "end-1c")
+            text.event_generate("<<Paste>>")
 
-    def can_edit_comment(self):
+    def position_comment_dialog(self, dialog, note, anchor):
+        dialog.update_idletasks()
+        canvas = self.canvas
+        if anchor is None:
+            x0, _, _, y1 = note.boxes[0]
+            x, y = self.to_canvas(x0, y1)
+            anchor = (canvas.winfo_rootx() + x - canvas.canvasx(0),
+                      canvas.winfo_rooty() + y - canvas.canvasy(0))
+        left, top = self.root.winfo_rootx(), self.root.winfo_rooty()
+        parent_width, parent_height = self.root.winfo_width(), self.root.winfo_height()
+        width = min(dialog.winfo_reqwidth(), parent_width)
+        height = min(dialog.winfo_reqheight(), max(1, parent_height - 32))
+        right, bottom = left + parent_width, top + parent_height
+        outer_height = height + 32
+        x, y = anchor
+        x = max(left, min(x + 12, right - width))
+        y = y + 12 if y + 12 + outer_height <= bottom else y - 12 - outer_height
+        y = max(top, min(y, bottom - outer_height))
+        dialog.geometry(f"{width}x{height}+{int(x)}+{int(y)}")
+
+    def can_edit_comment(self, note=None):
+        if note is None:
+            note = self.selected_highlight
         return (self.mode == "コメント" and not self.exporting and self.document is not None
-                and self.selected_highlight is not None and self.selected_highlight.page == self.index
+                and note is not None and note.page == self.index
                 and bool(self.document.permissions & pdf.PDF_PERM_ANNOTATE))
 
     def delete_selected_highlight(self, _event):
@@ -819,20 +924,52 @@ class Editor:
         return "break"
 
     def apply_highlight_comment(self, note, comment):
-        self.marks.append(HighlightComment(note.page, comment, xref=note.xref, mark_index=note.mark_index))
-        self.selected_highlight = replace(note, text=comment)
+        if note.xref is None and note.mark_index is None:
+            self.add_highlight(note.color, note.boxes, comment=comment)
+        else:
+            self.marks.append(HighlightComment(note.page, comment, xref=note.xref, mark_index=note.mark_index))
+            self.selected_highlight = replace(note, text=comment)
         self.refresh_comments()
         self.select_highlight(self.selected_highlight)
         self.set_status(self.status, "コメントを更新しました · 保存すると PDF に反映します")
 
+    def apply_highlight_color(self, color):
+        if self.exporting or self.mode != "コメント":
+            return
+        self.choose_tool(color)
+        if self.document is None or not self.document.permissions & pdf.PDF_PERM_ANNOTATE:
+            return
+        if self.text_selection and self.text_selection[0] == self.index:
+            self.add_highlight(color, self.text_selection[2])
+            return
+        if not self.can_edit_comment() or self.selected_highlight.color == color:
+            return
+        note = self.selected_highlight
+        change = HighlightColor(note.page, color, note.xref, note.mark_index)
+        if note.xref is not None:
+            try:
+                self.rebuild_document_edits((*self.marks, change))
+            except (ValueError, RuntimeError) as error:
+                self.notify(messagebox.showerror, "ハイライトの色を変更できませんでした", str(error))
+                return
+        self.marks.append(change)
+        self.selected_highlight = replace(note, color=color)
+        self.refresh_comments()
+        if note.xref is not None:
+            self.render(reset=False)
+        else:
+            self.paint_marks()
+        self.select_highlight(self.selected_highlight)
+        self.set_status(self.status, "ハイライトの色を変更しました · 保存すると PDF に反映します")
+
     def paint_search(self):
         self.canvas.delete("search_hit")
-        if self.image_size is None or self.search_index < 0 or not self.search_panel.winfo_ismapped():
+        if self.search_index < 0 or not self.search_panel.winfo_ismapped():
             return
         number, bounds, _ = self.search_hits[self.search_index]
-        if number == self.index:
+        if number in self.page_rasters:
             self.canvas.create_rectangle(
-                *self.to_canvas(bounds.x0, bounds.y0), *self.to_canvas(bounds.x1, bounds.y1),
+                *self.to_canvas(bounds.x0, bounds.y0, number), *self.to_canvas(bounds.x1, bounds.y1, number),
                 outline="#1d4ed8", width=2, tags="search_hit",
             )
 
@@ -846,12 +983,15 @@ class Editor:
         close.pack_configure(side="right")
         self.chat_picker = self.button(header, "実行ファイル…", self.choose_chat_executable)
         self.chat_picker.pack_configure(side="right")
+        options = tk.Frame(self.chat_panel, bg=PANEL)
+        options.pack(fill="x", pady=(6, 0))
         self.chat_service_choice = tk.StringVar(master=self.root, value=self.chat_service)
         self.chat_service_button = tk.Menubutton(
-            self.chat_panel, text=f"{CHAT_SERVICES[self.chat_service]} ▾", font=FONT, fg=INK, bg=PANEL,
+            options, text=f"{CHAT_SERVICES[self.chat_service]} ▾", font=FONT, fg=INK, bg=PANEL,
             activebackground=BORDER, activeforeground=INK, padx=10, pady=5,
         )
-        self.chat_service_button.pack(anchor="w", pady=(6, 0))
+        self.chat_service_button.pack(side="left")
+        self.font_size_picker(options, "chat").pack(side="right")
         self.chat_service_menu = tk.Menu(self.chat_service_button, tearoff=False)
         for service, label in CHAT_SERVICES.items():
             self.chat_service_menu.add_radiobutton(
@@ -868,23 +1008,21 @@ class Editor:
         self.transcript_frame.pack(fill="both", expand=True)
         scrollbar = ttk.Scrollbar(self.transcript_frame, orient="vertical")
         scrollbar.pack(side="right", fill="y")
-        self.transcript = tk.Text(self.transcript_frame, bg=BG, fg=INK, font=FONT, width=31,
+        self.transcript = tk.Text(self.transcript_frame, bg=BG, fg=INK, font=self.editor_fonts["chat"], width=31,
                                   height=4, padx=8, pady=8, wrap="word", relief="flat",
                                   state="disabled", yscrollcommand=scrollbar.set)
         self.transcript.pack(side="left", fill="both", expand=True)
-        self.transcript.tag_configure("speaker", foreground=ACCENT, font=("Yu Gothic UI", 10, "bold"))
+        self.transcript.tag_configure("speaker", foreground=ACCENT, font=self.chat_speaker_font)
         self.transcript.tag_configure("repost", foreground=ACCENT, underline=True)
         self.transcript.tag_bind("repost", "<Button-1>", self.repost_click)
         self.transcript.tag_bind("repost", "<Enter>", lambda _event: self.transcript.configure(cursor="hand2"))
         self.transcript.tag_bind("repost", "<Leave>", lambda _event: self.transcript.configure(cursor="xterm"))
         scrollbar.configure(command=self.transcript.yview)
         self.chat_input = tk.Text(composer, bg=BG, fg=INK, insertbackground=INK,
-                                  font=FONT, width=31, height=4, padx=7, pady=5,
+                                  font=self.editor_fonts["chat"], width=31, height=4, padx=7, pady=5,
                                   wrap="word", relief="flat", undo=True)
         self.chat_input.pack(fill="x", pady=(8, 3))
-        self.chat_input.bind("<Control-Return>", self.chat_action)
-        self.chat_input.bind("<Shift-Return>", self.chat_action)
-        self.bind_input_undo(self.chat_input)
+        self.bind_text_editor(self.chat_input, self.chat_action)
         self.attach_pdf = {service: tk.BooleanVar(master=self.root, value=True) for service in CHAT_SERVICES}
         self.attach_button = tk.Checkbutton(
             composer,
@@ -941,7 +1079,7 @@ class Editor:
                             "{service} が見つかりません。CLI の導入後に {command} でログインしてください。",
                             service=service, command=command)
         else:
-            self.set_status(self.chat_status, "PDF情報は同じ会話の最初に添付。Shift+Enter で送信。")
+            self.set_status(self.chat_status, "PDF情報は会話の最初に添付。Enter で送信、Shift+Enter で改行。")
 
     def toggle_chat(self):
         if self.chat_panel.winfo_manager():
@@ -1070,12 +1208,13 @@ class Editor:
         scrollbar = ttk.Scrollbar(body, orient="vertical")
         scrollbar.pack(side="right", fill="y")
         contents = tk.Text(body, width=60, height=10, wrap="word", undo=True, bg=BG, fg=INK,
-                           insertbackground=INK, font=FONT, padx=8, pady=8, yscrollcommand=scrollbar.set)
+                           insertbackground=INK, font=self.editor_fonts["chat"], padx=8, pady=8,
+                           yscrollcommand=scrollbar.set)
         contents.pack(side="left", fill="both", expand=True)
         contents.insert("1.0", post.text)
         contents.edit_reset()
-        self.bind_input_undo(contents)
         scrollbar.configure(command=contents.yview)
+        self.font_size_picker(dialog, "chat").pack(anchor="e", pady=(6, 0))
         attach = tk.BooleanVar(master=dialog, value=self.attach_pdf[self.chat_service].get())
         label = "表示ページの編集情報を添付" if post.editing else "PDF情報を添付"
         tk.Checkbutton(dialog, text=self.tr(label), variable=attach,
@@ -1099,22 +1238,42 @@ class Editor:
 
         self.button(controls, "キャンセル", dialog.destroy)
         self.button(controls, "編集案を再送" if post.editing else "再送", resend)
-        contents.bind("<Shift-Return>", resend)
-        contents.bind("<Control-Return>", resend)
+        self.bind_text_editor(contents, resend)
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.wait_visibility()
         dialog.grab_set()
         contents.focus_set()
 
-    def bind_input_undo(self, widget):
-        def undo_input(_event):
-            if widget.edit("canundo"):
-                widget.edit_undo()
+    def bind_text_editor(self, widget, submit, *, dialog=None):
+        def edit_event(sequence):
+            widget.event_generate(sequence)
             return "break"
 
-        widget.bind("<Control-z>", undo_input)
-        if sys.platform == "darwin":
-            widget.bind("<Command-z>", undo_input)
+        def select_all(_event):
+            widget.tag_add("sel", "1.0", "end-1c")
+            return "break"
+
+        def newline(_event):
+            if widget.tag_ranges("sel"):
+                widget.delete("sel.first", "sel.last")
+            widget.insert("insert", "\n")
+            widget.see("insert")
+            return "break"
+
+        modifiers = ("Control", "Command") if sys.platform == "darwin" else ("Control",)
+        for modifier in modifiers:
+            for key, sequence in (("x", "<<Cut>>"), ("c", "<<Copy>>"), ("v", "<<Paste>>"),
+                                  ("z", "<<Undo>>"), ("y", "<<Redo>>"), ("Shift-Z", "<<Redo>>")):
+                shortcut = f"<{modifier}-{key}>"
+                action = lambda _event, sequence=sequence: edit_event(sequence)
+                widget.bind(shortcut, action)
+                if dialog is not None:
+                    dialog.bind(shortcut, action)
+            widget.bind(f"<{modifier}-a>", select_all)
+        for key in ("Return", "KP_Enter"):
+            widget.bind(f"<{key}>", submit)
+            widget.bind(f"<Control-{key}>", submit)
+            widget.bind(f"<Shift-{key}>", newline)
 
     def chat_action(self, _event=None):
         self.send_chat()
@@ -1508,10 +1667,18 @@ class Editor:
             self.root.after_cancel(self.resize_job)
             self.resize_job = None
         self.cancel_drag()
+        offset = None
+        if not reset and self.index < len(self.page_layout):
+            previous = self.page_layout[self.index]
+            offset = (self.canvas.canvasy(0) - previous.y) / previous.scale
         self.canvas.delete("all")
+        self.page_rasters.clear()
         width = max(self.canvas.winfo_width(), 1)
         height = max(self.canvas.winfo_height(), 1)
         if self.document is None:
+            self.page_layout.clear()
+            self.page_tops.clear()
+            self.image_size = None
             self.canvas.configure(scrollregion=(0, 0, width, height))
             center = width / 2
             self.canvas.create_text(center, height / 2 - 28, text=self.tr("PDF を開く"), fill=INK,
@@ -1520,41 +1687,101 @@ class Editor:
                                     text=self.tr("PDF をここにドロップするか、「開く」を選んでください。"),
                                     fill=MUTED, font=("Yu Gothic UI", 11))
             return
-        page = self.document[self.index]
-        fit = (width - 68) / page.rect.width
-        if self.fit_page_mode:
-            fit = min(fit, (height - 48) / page.rect.height)
-        desired = self.zoom or max(0.1, fit)
-        scale = min(desired, 5600 / max(page.rect.width, page.rect.height),
-                    math.sqrt(14_000_000 / page.rect.get_area()))
-        try:
-            pix = page.get_pixmap(matrix=pdf.Matrix(scale, scale), colorspace=pdf.csRGB)
-            self.base_image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-        except (RuntimeError, tk.TclError) as error:
-            self.image_size = None
-            self.base_image = None
-            self.set_status(self.status, "ページを表示できません")
-            self.canvas.create_text(width / 2, height / 2, fill=INK, text=self.tr(str(error)), font=FONT)
-            return
-        self.image_size = (pix.width, pix.height)
-        self.render_scale = scale
-        self.origin = (max(24, (width - pix.width) / 2), max(24, (height - pix.height) / 2))
-        x, y = self.origin
-        self.canvas.create_rectangle(x + 5, y + 6, x + pix.width + 5, y + pix.height + 6,
-                                     fill="#0a0f1a", outline="")
-        self.page_image = self.canvas.create_image(x, y, anchor="nw")
-        self.region_size = max(width, pix.width + 48), max(height, pix.height + 48)
+        if self.geometry_document is not self.document:
+            self.page_sizes = tuple((page.rect.width, page.rect.height) for page in self.document)
+            self.geometry_document = self.document
+        y = PAGE_MARGIN
+        self.page_layout = []
+        for page_width, page_height in self.page_sizes:
+            fit = (width - 68) / page_width
+            if self.fit_page_mode:
+                fit = min(fit, (height - 48) / page_height)
+            scale = min(self.zoom or max(0.1, fit), 5600 / max(page_width, page_height),
+                        math.sqrt(14_000_000 / (page_width * page_height)))
+            pixels_w, pixels_h = math.ceil(page_width * scale), math.ceil(page_height * scale)
+            self.page_layout.append(PageLayout(max(PAGE_MARGIN, (width - pixels_w) / 2),
+                                               y, pixels_w, pixels_h, scale))
+            y += pixels_h + PAGE_GAP
+        self.page_tops = [page.y for page in self.page_layout]
+        region_width = max(width, max(page.width for page in self.page_layout) + 2 * PAGE_MARGIN)
+        region_height = max(height, y - PAGE_GAP + PAGE_MARGIN)
+        self.region_size = region_width, region_height
         self.canvas.configure(scrollregion=(0, 0, *self.region_size))
-        self.scale_label.configure(text=f"{scale:.0%}")
-        self.paint_marks()
+        self.activate_page(self.index)
         if reset:
             self.canvas.xview_moveto(0)
-            self.canvas.yview_moveto(0)
+        self.scroll_to_page(self.index, offset)
         if focus_search:
             self.center_match()
 
-    def to_canvas(self, x, y):
-        return self.origin[0] + x * self.render_scale, self.origin[1] + y * self.render_scale
+    def activate_page(self, number):
+        self.index = number
+        page = self.page_layout[number]
+        self.image_size = page.width, page.height
+        self.render_scale = page.scale
+        self.origin = page.x, page.y
+        self.scale_label.configure(text=f"{page.scale:.0%}")
+        self.update_controls()
+
+    def scroll_to_page(self, number, offset=None):
+        page = self.page_layout[number]
+        top = page.y - PAGE_MARGIN if offset is None else page.y + offset * page.scale
+        self.canvas.yview_moveto(top / self.region_size[1])
+        self.render_visible_pages()
+
+    def render_visible_pages(self):
+        if not self.page_layout:
+            return
+        top = self.canvas.canvasy(0)
+        bottom = top + self.canvas.winfo_height()
+        first = max(0, bisect_right(self.page_tops, top) - 1)
+        last = max(first, bisect_right(self.page_tops, bottom) - 1)
+        visible = range(first, last + 1)
+        changed = False
+        for number in tuple(self.page_rasters):
+            if number not in visible:
+                self.canvas.delete(f"page:{number}")
+                del self.page_rasters[number]
+                changed = True
+        for number in visible:
+            if number not in self.page_rasters:
+                self.render_page(number)
+                changed = True
+        if changed:
+            self.paint_marks()
+
+    def render_page(self, number):
+        layout = self.page_layout[number]
+        x, y, width, height, scale = layout.x, layout.y, layout.width, layout.height, layout.scale
+        tag = f"page:{number}"
+        try:
+            pix = self.document[number].get_pixmap(matrix=pdf.Matrix(scale, scale), colorspace=pdf.csRGB)
+            base = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        except (RuntimeError, tk.TclError) as error:
+            item = self.canvas.create_text(x + width / 2, y + height / 2, fill=INK, tags=tag,
+                                           text=self.tr(str(error)), font=FONT)
+            self.page_rasters[number] = item, None, None
+            return
+        self.canvas.create_rectangle(x + 5, y + 6, x + width + 5, y + height + 6,
+                                     fill="#0a0f1a", outline="", tags=tag)
+        item = self.canvas.create_image(x, y, anchor="nw", tags=tag)
+        self.page_rasters[number] = item, base, None
+
+    def to_canvas(self, x, y, number=None):
+        page = self.page_layout[self.index if number is None else number]
+        return page.x + x * page.scale, page.y + y * page.scale
+
+    def activate_page_at(self, event):
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        number = bisect_right(self.page_tops, y) - 1
+        if number < 0:
+            return False
+        page = self.page_layout[number]
+        if not (page.x <= x < page.x + page.width and y < page.y + page.height):
+            return False
+        if number != self.index:
+            self.activate_page(number)
+        return True
 
     def point_at(self, event, *, clamp=False):
         x = (self.canvas.canvasx(event.x) - self.origin[0]) / self.render_scale
@@ -1565,25 +1792,26 @@ class Editor:
         return (x, y) if 0 <= x <= bounds.width and 0 <= y <= bounds.height else None
 
     def paint_marks(self):
-        if self.base_image is None:
-            return
         self.canvas.delete("mark")
-        marks = group_marks(self.marks).get(self.index, ())
-        colors = [mark for mark in marks if mark.tool in HIGHLIGHTS]
-        if self.text_selection and self.text_selection[0] == self.index:
-            colors.append(Mark(self.index, "青", self.text_selection[2]))
-        self.image = ImageTk.PhotoImage(
-            preview_highlights(self.base_image, colors, self.render_scale), master=self.root,
-        )
-        self.canvas.itemconfigure(self.page_image, image=self.image)
-        for mark in marks:
-            if mark.tool != "墨消し":
+        pages = group_marks(self.marks)
+        for number, (item, base, _) in self.page_rasters.items():
+            if base is None:
                 continue
-            for x0, y0, x1, y1 in mark.boxes:
-                coordinates = (*self.to_canvas(x0, y0), *self.to_canvas(x1, y1))
-                self.canvas.create_rectangle(
-                    *coordinates, fill="#080a0e", outline="#fb923c", dash=(4, 3), tags="mark",
-                )
+            marks = pages.get(number, ())
+            colors = [mark for mark in marks if mark.tool in HIGHLIGHTS]
+            if self.text_selection and self.text_selection[0] == number:
+                colors.append(Mark(number, "青", self.text_selection[2]))
+            scale = self.page_layout[number].scale
+            image = ImageTk.PhotoImage(preview_highlights(base, colors, scale), master=self.root)
+            self.canvas.itemconfigure(item, image=image)
+            self.page_rasters[number] = item, base, image
+            for mark in marks:
+                if mark.tool == "墨消し":
+                    for x0, y0, x1, y1 in mark.boxes:
+                        self.canvas.create_rectangle(
+                            *self.to_canvas(x0, y0, number), *self.to_canvas(x1, y1, number),
+                            fill="#080a0e", outline="#fb923c", dash=(4, 3), tags="mark",
+                        )
         self.paint_search()
         self.paint_comment_selection()
 
@@ -1592,6 +1820,10 @@ class Editor:
             return
         self.canvas.focus_set()
         self.pointer_start = event.x, event.y
+        over_page = self.activate_page_at(event)
+        if not over_page and self.tool != "移動":
+            self.cancel_drag()
+            return
         if self.tool == "移動":
             self.canvas.scan_mark(event.x, event.y)
             self.drag = "pan"
@@ -1605,25 +1837,28 @@ class Editor:
                     self.update_controls()
 
     def double_click_page(self, event):
+        if self.exporting or not self.activate_page_at(event):
+            return
         if self.mode == "編集":
             return self.edit_text(event)
-        if self.exporting or self.document is None or self.image_size is None:
-            return
-        if not self.document.permissions & pdf.PDF_PERM_ANNOTATE:
-            return "break"
         point = self.point_at(event)
         self.cancel_drag()
         if point is None:
             return "break"
-        boxes = word_highlight_at(self.document[self.index], point, self.marks)
-        if not boxes:
-            return "break"
         existing = self.highlight_at(point)
-        if existing and len(existing.boxes) == 1 and all(
-            abs(a - b) < 0.1 for a, b in zip(existing.boxes[0], boxes[0], strict=True)
-        ):
+        can_annotate = bool(self.document.permissions & pdf.PDF_PERM_ANNOTATE)
+        if existing and can_annotate:
             self.select_highlight(existing)
-        else:
+            self.edit_highlight_comment(anchor=(event.x_root, event.y_root))
+            return "break"
+        if self.tool == "移動":
+            if text_near_point(self.document[self.index], point, self.marks, 6 / self.render_scale):
+                self.choose_tool("テキスト選択")
+            return "break"
+        if not can_annotate:
+            return "break"
+        boxes = word_highlight_at(self.document[self.index], point, self.marks)
+        if boxes:
             self.add_highlight(self.tool if self.tool in HIGHLIGHTS else "黄", boxes)
         return "break"
 
@@ -1769,10 +2004,10 @@ class Editor:
         self.paint_marks()
         self.update_controls()
 
-    def add_highlight(self, color, boxes):
+    def add_highlight(self, color, boxes, *, comment=""):
         self.text_selection = None
-        self.marks.append(Mark(self.index, color, boxes))
-        self.select_highlight(HighlightNote(self.index, boxes, "", mark_index=len(self.marks) - 1))
+        self.marks.append(Mark(self.index, color, boxes, comment))
+        self.select_highlight(HighlightNote(self.index, boxes, comment, mark_index=len(self.marks) - 1, color=color))
         self.set_status(self.status, "ハイライトを追加しました · 右クリックで操作を選択")
         self.paint_marks()
 
@@ -1799,8 +2034,8 @@ class Editor:
         if not self.marks or self.exporting:
             return
         mark = self.marks[-1]
-        restored_annotation = isinstance(mark, HighlightDeletion) and mark.xref is not None
-        if mark.tool == "編集" or restored_annotation:
+        rebuild_annotation = isinstance(mark, (HighlightColor, HighlightDeletion)) and mark.xref is not None
+        if mark.tool == "編集" or rebuild_annotation:
             try:
                 self.rebuild_document_edits(self.marks[:-1])
             except (ValueError, RuntimeError) as error:
@@ -1817,7 +2052,7 @@ class Editor:
             self.after_text_edit()
             return
         self.update_controls()
-        if reset or restored_annotation:
+        if reset or rebuild_annotation:
             self.render(reset=reset)
         else:
             self.paint_marks()
@@ -1859,9 +2094,10 @@ class Editor:
     def show_page(self, index):
         if self.document is None or self.exporting:
             return
-        self.index = min(max(0, index), self.document.page_count - 1)
-        self.update_controls()
-        self.render(reset=True)
+        index = min(max(0, index), self.document.page_count - 1)
+        self.cancel_drag()
+        self.activate_page(index)
+        self.scroll_to_page(index)
 
     def adjust_zoom(self, factor):
         if self.image_size is not None and not self.exporting:
@@ -1900,24 +2136,28 @@ class Editor:
             self.canvas.xview_scroll(-(event.delta // 120), "units")
         else:
             if event.delta:
-                step = max(1, abs(event.delta) // 120)
-                self.scroll_vertical(step if event.delta < 0 else -step, "units")
+                scale = 10 if sys.platform == "darwin" else 48 / 120
+                pixels = max(1, round(abs(event.delta) * scale))
+                self.scroll_vertical(pixels if event.delta < 0 else -pixels, "pixels")
 
     def scroll_vertical(self, amount, unit):
         if not amount or self.exporting or self.document is None:
             return
-        top, bottom = self.canvas.yview()
-        if amount > 0 and bottom >= 0.999 and self.index + 1 < self.document.page_count:
-            self.show_page(self.index + 1)
-        elif amount < 0 and top <= 0.001 and self.index > 0:
-            self.show_page(self.index - 1)
-            self.canvas.yview_moveto(1)
-        else:
+        if unit == "pages":
             self.canvas.yview_scroll(amount, unit)
+        else:
+            self.canvas.yview_scroll(amount if unit == "pixels" else amount * 48, "units")
 
     def report_vertical_scroll(self, first, last):
-        total = self.document.page_count if self.document else 1
-        self.vertical.set((self.index + float(first)) / total, (self.index + float(last)) / total)
+        self.vertical.set(first, last)
+        if not self.page_layout:
+            return
+        self.render_visible_pages()
+        if not isinstance(self.drag, tuple):
+            y = self.canvas.canvasy(self.canvas.winfo_height() / 3)
+            number = max(0, bisect_right(self.page_tops, y) - 1)
+            if number != self.index:
+                self.activate_page(number)
 
     def vertical_scrollbar(self, action, position, unit=None):
         if self.exporting or self.document is None:
@@ -1925,11 +2165,7 @@ class Editor:
         if action == "scroll":
             self.scroll_vertical(int(position), unit)
         elif action == "moveto":
-            page_offset = min(self.document.page_count - 1e-6, max(0, float(position) * self.document.page_count))
-            page = int(page_offset)
-            if page != self.index:
-                self.show_page(page)
-            self.canvas.yview_moveto(page_offset - page)
+            self.canvas.yview_moveto(float(position))
 
     def save(self):
         if self.document is not None and self.marks and not self.exporting:

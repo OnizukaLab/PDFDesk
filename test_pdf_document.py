@@ -8,7 +8,7 @@ from PIL import Image
 
 from ai_edits import parse_proposal
 from pdf_document import (
-    HIGHLIGHTS, HighlightComment, HighlightDeletion, Mark, TextEditBatch, apply_text_edits,
+    HIGHLIGHTS, HighlightColor, HighlightComment, HighlightDeletion, Mark, TextEditBatch, apply_text_edits,
     document_info_for_chat, editable_lines,
     export_pdf, file_signature, highlight_notes,
     make_text_edit, page_text_for_chat, preview_highlights, search_document,
@@ -175,6 +175,27 @@ class PdfExportTest(unittest.TestCase):
             with pdf.open(destination) as saved:
                 self.assertEqual([note.text for note in highlight_notes(saved, ())], ["keep"])
                 self.assertEqual(saved[0].get_text(), before)
+
+    def test_recolor_updates_saved_and_pending_highlights_without_losing_comments(self):
+        with TemporaryDirectory() as folder, pdf.open() as source:
+            page = source.new_page()
+            original = page.add_highlight_annot(pdf.Rect(25, 30, 85, 50))
+            original.set_info(content="saved comment")
+            original.update()
+            xref = original.xref
+            new = Mark(0, "黄", ((25, 60, 85, 80),), "pending comment")
+            marks = (new, HighlightColor(0, "赤", xref=xref), HighlightColor(0, "緑", mark_index=0))
+            output = Path(folder) / "recolored.pdf"
+            export_pdf(source.tobytes(), None, marks, output)
+            with pdf.open(output) as reopened:
+                notes = list(highlight_notes(reopened, ()))
+                self.assertEqual([(note.color, note.text) for note in notes],
+                                 [("赤", "saved comment"), ("緑", "pending comment")])
+
+            deleted = (*marks, HighlightDeletion(0, xref=xref))
+            export_pdf(source.tobytes(), None, deleted, output)
+            with pdf.open(output) as reopened:
+                self.assertEqual([note.text for note in highlight_notes(reopened, ())], ["pending comment"])
 
     def test_japanese_highlight_snaps_to_characters(self):
         with pdf.open() as source:

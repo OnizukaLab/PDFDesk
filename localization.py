@@ -34,6 +34,9 @@ TRANSLATIONS = {
     "ハイライト": ("Highlight", "高亮"),
     "Delete   選択したハイライトを削除": ("Delete   Remove the selected highlight", "Delete   删除选中的高亮"),
     "単語をダブルクリックしてハイライト": ("Double-click a word to highlight it", "双击词语即可高亮"),
+    "移動中に文字の近くをダブルクリックしてテキスト選択に切り替え": (
+        "In Pan, double-click near text to switch to Text Selection", "在移动工具中双击文字附近可切换到文本选择",
+    ),
     "ハイライトを削除しました · 保存すると PDF に反映します": (
         "Highlight removed · Save to write changes to the PDF", "已删除高亮 · 保存后写入 PDF",
     ),
@@ -50,9 +53,14 @@ TRANSLATIONS = {
     "コメント {count} 件": ("Comments ({count})", "{count} 条评论"),
     "コメントはまだありません。": ("No comments yet.", "暂无评论。"),
     "ハイライトのコメント": ("Highlight Comment", "高亮评论"),
-    "Shift+Enter で適用します。空欄のまま適用するとコメントを削除します。": (
-        "Press Shift+Enter to apply. Apply an empty comment to remove it.",
-        "按 Shift+Enter 应用。留空后应用可删除评论。",
+    "Enter で適用、Shift+Enter で改行。空欄で適用するとコメントを削除します。": (
+        "Enter applies. Shift+Enter inserts a line break. Apply an empty comment to remove it.",
+        "按 Enter 应用，按 Shift+Enter 换行。留空后应用可删除评论。",
+    ),
+    "ハイライトの色を変更できませんでした": ("Could Not Change Highlight Color", "无法更改高亮颜色"),
+    "変更するハイライトが見つかりませんでした。": ("The highlight to change was not found.", "未找到要更改的高亮。"),
+    "ハイライトの色を変更しました · 保存すると PDF に反映します": (
+        "Highlight color changed · Save to update the PDF", "已更改高亮颜色 · 保存后写入 PDF",
     ),
     "コメントを更新しました · 保存すると PDF に反映します": (
         "Comment updated · Save to write it to the PDF", "评论已更新 · 保存后写入 PDF",
@@ -82,9 +90,9 @@ TRANSLATIONS = {
         "{service} was not found. Install the CLI and sign in with {command}.",
         "未找到 {service}。请安装命令行工具，然后运行 {command} 登录。",
     ),
-    "PDF情報は同じ会話の最初に添付。Shift+Enter で送信。": (
-        "Attach PDF information once per conversation. Press Shift+Enter to send.",
-        "每个对话只附上一次 PDF 信息。按 Shift+Enter 发送。",
+    "PDF情報は会話の最初に添付。Enter で送信、Shift+Enter で改行。": (
+        "PDF information is attached once. Enter sends. Shift+Enter inserts a line break.",
+        "每个对话只附上一次 PDF 信息。按 Enter 发送，按 Shift+Enter 换行。",
     ),
     "Windows 実行ファイル": ("Windows executables", "Windows 可执行文件"),
     "すべてのファイル": ("All files", "所有文件"),
@@ -112,6 +120,8 @@ TRANSLATIONS = {
     "応答が完了してから再送してください。": ("Wait for the reply before resending.", "请等待回复完成后再重新发送。"),
     "投稿を編集して再送": ("Edit and Resend Message", "编辑并重新发送消息"),
     "表示ページの編集情報を添付": ("Attach editing information for this page", "附上当前页的编辑信息"),
+    "文字サイズ": ("Text size", "字号"),
+    "文字サイズの設定を保存できませんでした": ("Could Not Save Text Size", "无法保存字号设置"),
     "再送するテキストを入力してください。": ("Enter a message to resend.", "请输入要重新发送的消息。"),
     "キャンセル": ("Cancel", "取消"),
     "編集案を再送": ("Resend Edit Request", "重新发送编辑请求"),
@@ -234,15 +244,19 @@ TRANSLATIONS = {
     "F3 / Shift+F3   次／前の検索結果": ("F3 / Shift+F3   Next / previous match", "F3 / Shift+F3   下一个／上一个结果"),
     "Ctrl+C   選択した文字やハイライトをコピー": ("Ctrl+C   Copy selected or highlighted text", "Ctrl+C   复制选中或高亮的文本"),
     "Ctrl+V   チャット欄に貼り付け": ("Ctrl+V   Paste in chat", "Ctrl+V   粘贴到聊天框"),
-    "Shift+Enter / Ctrl+Enter   チャット送信": ("Shift+Enter / Ctrl+Enter   Send chat message", "Shift+Enter / Ctrl+Enter   发送聊天消息"),
+    "Enter   チャット送信": ("Enter   Send chat message", "Enter   发送聊天消息"),
+    "Shift+Enter   コメント・チャットで改行": (
+        "Shift+Enter   Insert a line break in comments or chat", "Shift+Enter   在评论或聊天中换行",
+    ),
     "Ctrl+P   印刷": ("Ctrl+P   Print", "Ctrl+P   打印"),
     "Ctrl++ / Ctrl+− / Ctrl+0   拡大／縮小／全体表示": (
         "Ctrl++ / Ctrl+− / Ctrl+0   Zoom in / out / fit page", "Ctrl++ / Ctrl+− / Ctrl+0   放大／缩小／适应页面",
     ),
     "Page Up / Page Down   上下スクロール": ("Page Up / Page Down   Scroll up / down", "Page Up / Page Down   向上／向下滚动"),
     "F1   この一覧": ("F1   Show shortcuts", "F1   显示快捷键"),
-    "Ctrl+V / Ctrl+B   PDF 表示で次／前のページ": (
-        "Ctrl+V / Ctrl+B   Next / previous page in the PDF view", "Ctrl+V / Ctrl+B   PDF 视图中跳转至下一页／上一页",
+    "Ctrl+V（ハイライト未選択時） / Ctrl+B   次／前のページ": (
+        "Ctrl+V (with no highlight selected) / Ctrl+B   Next / previous page",
+        "Ctrl+V（未选择高亮时） / Ctrl+B   下一页／上一页",
     ),
     "Ctrl+クリック   Web リンクを開く": ("Ctrl+click   Open web link", "Ctrl+单击   打开网页链接"),
     "ハイライトの色を選び、文字の上からドラッグ": (
@@ -251,8 +265,11 @@ TRANSLATIONS = {
     "ハイライトを右クリックしてコメント入力や用語の質問": (
         "Right-click a highlight to edit its comment or ask about the term", "右键点击高亮以编辑评论或查询术语",
     ),
-    "Shift+Enter   入力したコメントを適用": (
-        "Shift+Enter   Apply the comment", "Shift+Enter   应用评论",
+    "Enter   入力したコメントを適用": (
+        "Enter   Apply the comment", "Enter   应用评论",
+    ),
+    "Ctrl+V   選択したハイライトにコメントを貼り付け": (
+        "Ctrl+V   Paste a comment on the selected highlight", "Ctrl+V   粘贴选中高亮的评论",
     ),
     "「コメント一覧」の項目を選ぶと該当箇所へ移動": (
         "Select a comment in Comments to jump to its highlight", "选择评论列表中的项目即可跳转到对应高亮",
@@ -358,9 +375,13 @@ def load_language():
 
 
 def save_language(language):
+    save_setting("language", language)
+
+
+def save_setting(key, value):
     path = settings_path()
     settings = load_settings(path)
-    settings["language"] = language
+    settings[key] = value
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = NamedTemporaryFile(mode="w", dir=path.parent, prefix="settings-", suffix=".tmp",
                                   encoding="utf-8", delete=False)

@@ -1,4 +1,4 @@
-name: Windows and macOS installers for 0.1.12
+name: Windows and macOS installers
 
 on:
   push:
@@ -6,13 +6,14 @@ on:
     paths:
       - .github/workflows/macos.yml
       - installer.iss
+      - version.py
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: pdfdesk-release-0.1.12
+  group: pdfdesk-release
   cancel-in-progress: false
 
 jobs:
@@ -20,6 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       platform: ${{ steps.scope.outputs.platform }}
+      version: ${{ steps.scope.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -43,6 +45,9 @@ jobs:
             fi
           fi
           echo "platform=$platform" >> "$GITHUB_OUTPUT"
+          version="$(python3 -c 'from version import APP_VERSION; print(APP_VERSION)')"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
     needs: plan
@@ -72,7 +77,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macOS-${{ matrix.architecture }}
-          path: dist/PDFDesk-0.1.12-macOS-${{ matrix.architecture }}.dmg
+          path: dist/PDFDesk-${{ needs.plan.outputs.version }}-macOS-${{ matrix.architecture }}.dmg
           if-no-files-found: error
 
   windows:
@@ -80,6 +85,8 @@ jobs:
     if: needs.plan.outputs.platform != 'macos'
     runs-on: windows-2025
     timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -96,17 +103,17 @@ jobs:
           if (-not $compiler) {
             $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
           }
-          & .\build.ps1 -Version '0.1.12' -InnoCompiler $compiler
+          & .\build.ps1 -Version $env:VERSION -InnoCompiler $compiler
           $binary = (Resolve-Path -LiteralPath 'build\app\PDFDesk.exe').Path
           $test = Start-Process -FilePath $binary -ArgumentList '--smoke-test' -WindowStyle Hidden -PassThru
           if (-not $test.WaitForExit(60000) -or $test.ExitCode -ne 0) {
             throw 'The Windows startup test failed.'
           }
-          Get-FileHash -LiteralPath 'dist\PDFDesk-Setup-0.1.12-x64.exe'
+          Get-FileHash -LiteralPath "dist\PDFDesk-Setup-$env:VERSION-x64.exe"
       - uses: actions/upload-artifact@v4
         with:
           name: Windows-x64
-          path: dist/PDFDesk-Setup-0.1.12-x64.exe
+          path: dist/PDFDesk-Setup-${{ needs.plan.outputs.version }}-x64.exe
           if-no-files-found: error
 
   publish:
@@ -122,36 +129,47 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       PLATFORM: ${{ needs.plan.outputs.platform }}
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: installers
           merge-multiple: true
       - name: Back up the current assets
+        id: backup
         shell: bash
         run: |
           set -euo pipefail
-          tag=v0.1.12
-          test "$(gh release view "$tag" --json tagName,isDraft,isPrerelease --jq 'select(.isDraft == false and .isPrerelease == false) | .tagName')" = "$tag"
+          tag="v$VERSION"
+          if ! gh release view "$tag" --json tagName,isDraft,isPrerelease > release-state.json; then
+            test "$PLATFORM" = all
+            echo 'existing=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          jq -e --arg tag "$tag" '.tagName == $tag and (.isDraft | not) and (.isPrerelease | not)' release-state.json
+          echo 'existing=true' >> "$GITHUB_OUTPUT"
           gh release download "$tag" --dir previous-assets \
-            --pattern 'PDFDesk-Setup-0.1.12-x64.exe' \
-            --pattern 'PDFDesk-0.1.12-macOS-*.dmg'
+            --pattern "PDFDesk-Setup-$VERSION-x64.exe" \
+            --pattern "PDFDesk-$VERSION-macOS-*.dmg"
           gh release view "$tag" --json body --jq .body > previous-assets/release-notes.md
       - uses: actions/upload-artifact@v4
+        if: steps.backup.outputs.existing == 'true'
         with:
-          name: previous-0.1.12-release
+          name: previous-${{ needs.plan.outputs.version }}-release
           path: previous-assets/
           retention-days: 14
           if-no-files-found: error
-      - name: Refresh the 0.1.12 release
+      - name: Publish the release
+        env:
+          EXISTING: ${{ steps.backup.outputs.existing }}
         shell: bash
         run: |
           set -euo pipefail
-          tag=v0.1.12
+          tag="v$VERSION"
           files=(
-            PDFDesk-Setup-0.1.12-x64.exe
-            PDFDesk-0.1.12-macOS-arm64.dmg
-            PDFDesk-0.1.12-macOS-x86_64.dmg
+            "PDFDesk-Setup-$VERSION-x64.exe"
+            "PDFDesk-$VERSION-macOS-arm64.dmg"
+            "PDFDesk-$VERSION-macOS-x86_64.dmg"
           )
           updates=("${files[@]}")
           case "$PLATFORM" in
@@ -166,7 +184,9 @@ jobs:
           fi
           for name in "${updates[@]}"; do
             test -s "installers/$name"
-            test -s "previous-assets/$name"
+            if [[ "$EXISTING" == true ]]; then
+              test -s "previous-assets/$name"
+            fi
           done
           replaced=()
           restore_on_failure() {
@@ -175,19 +195,20 @@ jobs:
             done
             gh release edit "$tag" --notes-file previous-assets/release-notes.md || true
           }
-          trap restore_on_failure ERR
-          for name in "${updates[@]}"; do
-            replaced+=("$name")
-            gh release upload "$tag" "installers/$name" --clobber
-            expected="sha256:$(sha256sum "installers/$name" | cut -d' ' -f1)"
-            digest="$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq ".assets[] | select(.name == \"$name\") | .digest")"
-            test "$digest" = "$expected"
-          done
-          sed -e '/^## 0\.1\.12 更新/,$d' -e '/^\*\*インストーラーの SHA-256\*\*/,$d' \
-            previous-assets/release-notes.md > release-notes.md
+          if [[ "$EXISTING" == true ]]; then
+            trap restore_on_failure ERR
+            sed -E -e '/^## [0-9]+\.[0-9]+\.[0-9]+ 更新/,$d' \
+              -e '/^\*\*インストーラーの SHA-256\*\*/,$d' previous-assets/release-notes.md > release-notes.md
+          fi
           {
-            echo '## 0.1.12 更新'
+            printf '## %s 更新\n' "$VERSION"
             echo
+            echo '- ページの境目をまたいで PDF を連続スクロールできます。'
+            echo '- コメントと AI チャットで Enter は確定、Shift+Enter は改行です。切り取り、貼り付け、取り消しなどの編集ショートカットも使えます。'
+            echo '- コメント編集と AI チャットの文字サイズを個別に変更でき、設定は次回起動時にも引き継がれます。'
+            echo '- 色ボタンで選択した文字を着色したり、既存のハイライトの色を変更したりできます。ハイライトをダブルクリックすると、近くにコメント編集画面が開きます。'
+            echo '- 選択した文字も右クリックからコメントを付けられます。選択中のハイライトには Ctrl+V でコメントを貼り付けられます。'
+            echo '- 「移動」中にハイライトされていない文字の近くをダブルクリックすると、「テキスト選択」に切り替わります。'
             echo '- AIチャットに開いている PDF の情報を添付できます。同じ PDF と AI の会話では初回だけ本文を送り、PDFDesk の再起動後も続きから質問できます。'
             echo '- ハイライトやコメントだけの上書き保存では AI の会話を継続します。本文の編集や墨消しで添付内容が変わると、新しい会話に切り替わります。'
             echo '- 色付きハイライトがドラッグ中から各行の文字に沿って表示されます。検索欄や AI チャットからも Ctrl+S（macOS は ⌘S も可）で保存できます。'
@@ -217,5 +238,23 @@ jobs:
             done
             echo '~~~'
           } >> release-notes.md
-          gh release edit "$tag" --notes-file release-notes.md
+          if [[ "$EXISTING" == true ]]; then
+            for name in "${updates[@]}"; do
+              replaced+=("$name")
+              gh release upload "$tag" "installers/$name" --clobber
+            done
+          else
+            paths=()
+            for name in "${updates[@]}"; do paths+=("installers/$name"); done
+            gh release create "$tag" "${paths[@]}" --target "$GITHUB_SHA" --latest \
+              --title "PDFDesk $VERSION" --notes-file release-notes.md
+          fi
+          for name in "${updates[@]}"; do
+            expected="sha256:$(sha256sum "installers/$name" | cut -d' ' -f1)"
+            digest="$(gh api "repos/$GH_REPO/releases/tags/$tag" --jq ".assets[] | select(.name == \"$name\") | .digest")"
+            test "$digest" = "$expected"
+          done
+          if [[ "$EXISTING" == true ]]; then
+            gh release edit "$tag" --notes-file release-notes.md
+          fi
           trap - ERR

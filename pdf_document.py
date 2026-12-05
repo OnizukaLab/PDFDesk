@@ -53,12 +53,22 @@ class HighlightDeletion:
 
 
 @dataclass(frozen=True)
+class HighlightColor:
+    page: int
+    color: str
+    xref: int | None = None
+    mark_index: int | None = None
+    tool = "highlight_color"
+
+
+@dataclass(frozen=True)
 class HighlightNote:
     page: int
     boxes: tuple[tuple[float, float, float, float], ...]
     text: str
     xref: int | None = None
     mark_index: int | None = None
+    color: str | None = None
 
     @property
     def key(self):
@@ -115,6 +125,8 @@ def highlight_notes(document, marks, page_number=None):
     deleted = deleted_highlights(marks)
     updates = {(mark.page, mark.xref, mark.mark_index): mark.text
                for mark in marks if isinstance(mark, HighlightComment)}
+    pending_colors = {mark.mark_index: mark.color for mark in marks
+                      if isinstance(mark, HighlightColor) and mark.mark_index is not None}
     pages = document if page_number is None else (document[page_number],)
     for page in pages:
         for annot in page.annots(types=(pdf.PDF_ANNOT_HIGHLIGHT,)):
@@ -124,12 +136,16 @@ def highlight_notes(document, marks, page_number=None):
             rects = [pdf.Quad(vertices[i:i + 4]).rect for i in range(0, len(vertices) - 3, 4)]
             boxes = tuple(tuple(rect * page.rotation_matrix) for rect in (rects or [annot.rect]))
             text = updates.get((page.number, annot.xref, None), annot.info.get("content") or "")
-            yield HighlightNote(page.number, boxes, text, xref=annot.xref)
+            stroke = annot.colors["stroke"] or ()
+            color = next((name for name, (_, rgb) in HIGHLIGHTS.items()
+                          if len(stroke) == len(rgb) and all(abs(a - b) < 1e-5 for a, b in zip(stroke, rgb))), None)
+            yield HighlightNote(page.number, boxes, text, xref=annot.xref, color=color)
     for index, mark in enumerate(marks):
         if (mark.tool in HIGHLIGHTS and (page_number is None or mark.page == page_number)
                 and (mark.page, None, index) not in deleted):
             text = updates.get((mark.page, None, index), mark.comment)
-            yield HighlightNote(mark.page, mark.boxes, text, mark_index=index)
+            yield HighlightNote(mark.page, mark.boxes, text, mark_index=index,
+                                color=pending_colors.get(index, mark.tool))
 
 
 def preview_highlights(base, marks, scale):
@@ -279,6 +295,17 @@ def drag_text_range(page, start, end, *, lines=None):
     return lines, first, last
 
 
+def text_near_point(page, point, marks, tolerance):
+    x, y = point
+    area = pdf.Rect(x - tolerance, y - tolerance, x + tolerance, y + tolerance)
+    masks = highlight_redaction_masks(page, marks)
+    return any(
+        not letter.isspace() and box.intersects(area) and not any(box.intersects(mask) for mask in masks)
+        for bounds, glyphs, _ in selection_lines(page) if bounds.intersects(area)
+        for letter, box in glyphs
+    )
+
+
 def word_highlight_at(page, point, marks):
     dragged = drag_text_range(page, point, point)
     if dragged is None:
@@ -343,15 +370,19 @@ def group_marks(marks):
     deleted = deleted_highlights(marks)
     pending_comments = {mark.mark_index: mark.text for mark in marks
                         if isinstance(mark, HighlightComment) and mark.mark_index is not None}
+    pending_colors = {mark.mark_index: mark.color for mark in marks
+                      if isinstance(mark, HighlightColor) and mark.mark_index is not None}
     pages = {}
     for index, mark in enumerate(marks):
-        if isinstance(mark, HighlightDeletion) or (mark.page, None, index) in deleted:
+        if isinstance(mark, (HighlightColor, HighlightDeletion)) or (mark.page, None, index) in deleted:
             continue
         if isinstance(mark, HighlightComment):
             if mark.mark_index is not None or (mark.page, mark.xref, None) in deleted:
                 continue
         if index in pending_comments:
             mark = replace(mark, comment=pending_comments[index])
+        if index in pending_colors:
+            mark = replace(mark, tool=pending_colors[index])
         pages.setdefault(mark.page, []).append(mark)
     return pages
 
@@ -555,6 +586,17 @@ def apply_document_edits(document, marks):
             if annotation is None or annotation.type[0] != pdf.PDF_ANNOT_HIGHLIGHT:
                 raise ValueError("削除するハイライトが見つかりませんでした。")
             page.delete_annot(annotation)
+    deleted = deleted_highlights(marks)
+    colors = {(mark.page, mark.xref): mark.color for mark in marks
+              if isinstance(mark, HighlightColor) and mark.xref is not None
+              and (mark.page, mark.xref, None) not in deleted}
+    for (number, xref), color in colors.items():
+        page = document[number]
+        annotation = page.load_annot(xref)
+        if annotation is None or annotation.type[0] != pdf.PDF_ANNOT_HIGHLIGHT:
+            raise ValueError("変更するハイライトが見つかりませんでした。")
+        annotation.set_colors(stroke=HIGHLIGHTS[color][1])
+        annotation.update(blend_mode="Multiply")
     apply_text_edits(document, marks)
 
 
