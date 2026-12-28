@@ -2,8 +2,9 @@ from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from itertools import islice
 import math
-from multiprocessing import freeze_support
+from multiprocessing import freeze_support, get_context
 import os
 from pathlib import Path
 import sqlite3
@@ -27,10 +28,10 @@ from codex_code import ask_codex, locate_codex
 from localization import LANGUAGES, load_language, load_settings, save_language, save_setting, settings_path, translate
 from pdf_document import (
     HIGHLIGHTS, HighlightColor, HighlightComment, HighlightDeletion, HighlightNote, LinkEdit, Mark, TextEditBatch,
-    apply_document_edits, document_info_for_chat, editable_lines, export_pdf, file_signature, group_marks, highlight_notes, is_web_url,
-    make_text_edit, open_document, page_links, page_text_for_chat, preview_highlights,
-    search_document, select_page_text, selected_text_line, selection_lines, text_in_highlight, text_line_at,
-    text_near_point, word_highlight_at,
+    apply_document_edits, document_info_for_chat, editable_lines, export_pdf, file_signature, group_comment_notes, group_marks, highlight_notes,
+    initialize_search_worker, make_text_edit, open_document, page_text_for_chat, preview_highlights,
+    search_page, search_page_order, search_worker_pages, select_page_text, selected_text_line, selection_lines, text_in_highlight, text_line_at,
+    text_near_point, web_link_at, word_highlight_at,
 )
 from version import APP_VERSION
 
@@ -99,6 +100,7 @@ class Editor:
         self.drag = None
         self.drag_text_lines = None
         self.pointer_start = None
+        self.pointer_moved = False
         self.selected_highlight = None
         self.comment_notes = []
         self.text_selection = None
@@ -115,6 +117,14 @@ class Editor:
         self.search_hits = []
         self.search_phrase = ""
         self.search_index = -1
+        self.search_pool = None
+        self.search_future = None
+        self.search_job = None
+        self.search_pages = None
+        self.search_running = False
+        self.search_failed = False
+        self.search_origin = None
+        self.search_auto_jump = False
         self.claude = locate_claude()
         self.codex = locate_codex()
         self.chat_service = "Codex"
@@ -327,8 +337,9 @@ class Editor:
         self.canvas.bind("<Configure>", self.on_resize)
         self.canvas.bind("<ButtonPress-1>", self.start_drag)
         self.canvas.bind("<B1-Motion>", self.move_drag)
-        self.canvas.bind("<ButtonRelease-1>", self.end_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.click_page)
         self.canvas.bind("<Control-ButtonRelease-1>", self.open_page_link)
+        self.canvas.bind("<Motion>", self.update_link_cursor)
         self.canvas.bind("<Double-Button-1>", self.double_click_page)
         self.canvas.bind("<ButtonRelease-3>", self.right_click_highlight)
         if sys.platform == "darwin":
@@ -408,7 +419,7 @@ class Editor:
             "Ctrl+C   選択した文字やハイライトをコピー",
             "Ctrl+V   チャット欄に貼り付け",
             "Ctrl+V（ハイライト未選択時） / Ctrl+B   次／前のページ",
-            "Ctrl+クリック   Web リンクを開く",
+            "クリック（移動・テキスト選択） / Ctrl+クリック   Web リンクを開く",
             "Enter   チャット送信",
             "Shift+Enter   コメント・チャットで改行",
             "Ctrl+P   印刷",
@@ -451,8 +462,8 @@ class Editor:
         self.button(controls, "検索", self.run_search)
         self.button(controls, "‹", lambda: self.next_hit(-1))
         self.button(controls, "›", lambda: self.next_hit(1))
-        self.search_count = tk.Label(controls, bg=PANEL, fg=MUTED, font=FONT)
-        self.search_count.pack(side="right", padx=4)
+        self.search_count = tk.Label(self.search_panel, bg=PANEL, fg=MUTED, font=FONT)
+        self.search_count.pack(anchor="w", padx=4, pady=(0, 4))
         results_frame = tk.Frame(self.search_panel, bg=BG)
         results_frame.pack(fill="both", expand=True)
         scrollbar = ttk.Scrollbar(results_frame, orient="vertical")
@@ -569,39 +580,127 @@ class Editor:
         else:
             self.choose_tool("移動")
 
-    def refresh_search(self):
+    def cancel_search(self):
+        if self.search_job is not None:
+            self.root.after_cancel(self.search_job)
+            self.search_job = None
+        if self.search_future is not None:
+            self.search_future.cancel()
+            self.search_future = None
+        if self.search_pool is not None:
+            self.search_pool.shutdown(wait=False, cancel_futures=True)
+            self.search_pool = None
+        self.search_running = False
+        self.search_pages = None
+
+    def refresh_search(self, *, auto_jump=False):
+        self.cancel_search()
         self.search_hits = []
-        if self.search_phrase:
-            self.search_hits = list(search_document(self.document, self.search_phrase, self.marks))
         self.search_index = -1
+        self.search_failed = False
+        self.search_origin = self.index
+        self.search_auto_jump = auto_jump
         self.populate_search_results()
         self.paint_search()
+        if not self.search_phrase or self.document is None:
+            return
+        try:
+            self.search_hits = list(search_page(self.document[self.index], self.search_phrase, self.marks))
+            self.search_pages = search_page_order(self.document.page_count, self.index)
+            next(self.search_pages)  # Already searched the displayed page.
+            self.populate_search_results()
+            if auto_jump and self.search_hits:
+                self.jump_to_hit(0)
+            first = tuple(islice(self.search_pages, 8))
+            if not first:
+                return
+            self.search_pool = ProcessPoolExecutor(
+                max_workers=1, mp_context=get_context("spawn"),
+                initializer=initialize_search_worker,
+                initargs=(self.data, self.password, tuple(self.marks)),
+            )
+            self.search_running = True
+            self.update_search_count()
+            # Let Tk paint the current-page results before starting the worker.
+            self.search_job = self.root.after(1, self.submit_search_pages, first)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.fail_search(error)
+
+    def submit_search_pages(self, numbers):
+        self.search_job = None
+        try:
+            self.search_future = self.search_pool.submit(search_worker_pages, numbers, self.search_phrase)
+            self.search_job = self.root.after(15, self.poll_search)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.fail_search(error)
+
+    def poll_search(self):
+        self.search_job = None
+        if not self.search_future.done():
+            self.search_job = self.root.after(15, self.poll_search)
+            return
+        try:
+            hits = self.search_future.result()
+        except Exception as error:
+            self.fail_search(error)
+            return
+        self.search_future = None
+        if hits:
+            self.search_hits.extend(hits)
+            self.results.insert("end", *self.search_rows(hits))
+            if (self.search_auto_jump and self.search_index < 0 and self.index == self.search_origin
+                    and self.search_panel.winfo_ismapped() and not self.exporting):
+                self.jump_to_hit(0)
+        self.update_search_count()
+        numbers = tuple(islice(self.search_pages, 8))
+        if not numbers:
+            self.cancel_search()
+            self.update_search_count()
+        else:
+            self.submit_search_pages(numbers)
+
+    def fail_search(self, error):
+        self.cancel_search()
+        self.search_failed = True
+        self.update_search_count()
+        self.set_status(self.status, "検索を完了できませんでした · {error}", error=str(error))
+
+    def search_rows(self, hits):
+        return [self.tr("{page} ページ  ·  {snippet}", page=number + 1, snippet=snippet)
+                for number, _, snippet in hits]
+
+    def update_search_count(self):
+        if self.search_index >= 0:
+            count = f"{self.search_index + 1} / {len(self.search_hits)}"
+        else:
+            count = self.tr("{count} 件", count=len(self.search_hits)) if self.search_phrase else ""
+        if self.search_running:
+            count += " · " + self.tr("検索中…")
+        elif self.search_failed:
+            count += " · " + self.tr("検索未完了")
+        self.search_count.configure(text=count)
 
     def populate_search_results(self):
         first, _ = self.results.yview()
         self.results.delete(0, "end")
         if self.search_hits:
-            rows = [self.tr("{page} ページ  ·  {snippet}", page=number + 1, snippet=snippet)
-                    for number, _, snippet in self.search_hits]
-            self.results.insert("end", *rows)
+            self.results.insert("end", *self.search_rows(self.search_hits))
         if self.search_index >= 0:
             self.results.selection_set(self.search_index)
-            count = f"{self.search_index + 1} / {len(self.search_hits)}"
-        else:
-            count = self.tr("{count} 件", count=len(self.search_hits)) if self.search_phrase else ""
         self.results.yview_moveto(first)
-        self.search_count.configure(text=count)
+        self.update_search_count()
 
     def run_search(self):
         if self.document is None or self.exporting:
             return "break"
         phrase = self.query.get().strip()
-        if phrase == self.search_phrase and self.search_index >= 0:
-            return self.next_hit(1)
+        if phrase == self.search_phrase and not self.search_failed:
+            if self.search_index >= 0:
+                return self.next_hit(1)
+            if self.search_running:
+                return "break"
         self.search_phrase = phrase
-        self.refresh_search()
-        if self.search_hits:
-            self.jump_to_hit(0)
+        self.refresh_search(auto_jump=True)
         return "break"
 
     def next_hit(self, direction):
@@ -622,7 +721,7 @@ class Editor:
         self.results.selection_clear(0, "end")
         self.results.selection_set(index)
         self.results.see(index)
-        self.search_count.configure(text=f"{index + 1} / {len(self.search_hits)}")
+        self.update_search_count()
         number, bounds, _ = self.search_hits[index]
         if number != self.index:
             self.show_page(number)
@@ -679,6 +778,11 @@ class Editor:
         if sys.platform == "darwin":
             self.comment_detail.bind("<Command-v>", self.paste_highlight_comment)
         detail_scroll.configure(command=self.comment_detail.yview)
+        self.comment_occurrences = tk.Frame(self.comments_panel, bg=PANEL)
+        self.comment_previous = self.button(self.comment_occurrences, "‹", lambda: self.step_comment_occurrence(-1))
+        self.comment_next = self.button(self.comment_occurrences, "›", lambda: self.step_comment_occurrence(1))
+        self.comment_position = tk.Label(self.comment_occurrences, bg=PANEL, fg=MUTED, font=FONT)
+        self.comment_position.pack(side="left", padx=5)
 
     def toggle_comments(self):
         if self.comments_panel.winfo_manager():
@@ -701,17 +805,17 @@ class Editor:
         if not self.comments_panel.winfo_manager() or self.document is None:
             return
         first, _ = self.comment_list.yview()
-        self.comment_notes = sorted(
-            (note for note in highlight_notes(self.document, self.marks) if note.text.strip()),
-            key=lambda note: (note.page, note.boxes[0][1], note.boxes[0][0]),
-        )
+        self.comment_notes = group_comment_notes(self.document, self.marks)
         self.comment_list.delete(0, "end")
-        for index, note in enumerate(self.comment_notes):
+        for index, group in enumerate(self.comment_notes):
+            note = group[0]
             snippet = " ".join(note.text.split())
             if len(snippet) > 64:
                 snippet = snippet[:63] + "…"
+            if len(group) > 1:
+                snippet = f"×{len(group)}  {snippet}"
             self.comment_list.insert("end", self.tr("{page} ページ  ·  {snippet}", page=note.page + 1, snippet=snippet))
-            if self.selected_highlight and note.key == self.selected_highlight.key:
+            if self.selected_highlight and any(n.key == self.selected_highlight.key for n in group):
                 self.comment_list.selection_set(index)
         count = len(self.comment_notes)
         self.comment_count.configure(text=self.tr("コメント {count} 件", count=count) if count
@@ -725,12 +829,34 @@ class Editor:
         if note is not None:
             self.comment_detail.insert("1.0", note.text)
         self.comment_detail.configure(state="disabled")
+        self.comment_occurrences.pack_forget()
+        if note is not None:
+            for group in self.comment_notes:
+                for index, occurrence in enumerate(group):
+                    if occurrence.key == note.key and len(group) > 1:
+                        self.comment_position.configure(text=self.tr("{page} ページ", page=occurrence.page + 1)
+                                                            + f" · {index + 1} / {len(group)}")
+                        self.comment_occurrences.pack(fill="x")
+                        return
+
+    def step_comment_occurrence(self, direction):
+        if self.exporting or self.selected_highlight is None:
+            return
+        for group in self.comment_notes:
+            for index, note in enumerate(group):
+                if note.key == self.selected_highlight.key:
+                    self.go_to_comment_occurrence(group[(index + direction) % len(group)])
+                    return
 
     def jump_to_comment(self, _event):
         selected = self.comment_list.curselection()
         if not selected or self.exporting:
             return
-        note = self.comment_notes[selected[0]]
+        group = self.comment_notes[selected[0]]
+        note = next((n for n in group if self.selected_highlight and n.key == self.selected_highlight.key), group[0])
+        self.go_to_comment_occurrence(note)
+
+    def go_to_comment_occurrence(self, note):
         self.select_highlight(note)
         if note.page != self.index:
             self.show_page(note.page)
@@ -745,7 +871,7 @@ class Editor:
         if self.comments_panel.winfo_manager():
             self.comment_list.selection_clear(0, "end")
             for index, row in enumerate(self.comment_notes):
-                if note is not None and row.key == note.key:
+                if note is not None and any(n.key == note.key for n in row):
                     self.comment_list.selection_set(index)
                     self.comment_list.see(index)
                     break
@@ -1820,6 +1946,7 @@ class Editor:
             return
         self.canvas.focus_set()
         self.pointer_start = event.x, event.y
+        self.pointer_moved = False
         over_page = self.activate_page_at(event)
         if not over_page and self.tool != "移動":
             self.cancel_drag()
@@ -1839,6 +1966,9 @@ class Editor:
     def double_click_page(self, event):
         if self.exporting or not self.activate_page_at(event):
             return
+        if self.tool in ("移動", "テキスト選択") and self.link_at_event(event):
+            self.cancel_drag()
+            return "break"
         if self.mode == "編集":
             return self.edit_text(event)
         point = self.point_at(event)
@@ -1927,6 +2057,8 @@ class Editor:
         self.update_controls()
 
     def move_drag(self, event):
+        if self.pointer_start is not None and math.dist(self.pointer_start, (event.x, event.y)) >= 3:
+            self.pointer_moved = True
         if self.drag is None:
             return
         if self.drag == "pan":
@@ -2076,19 +2208,43 @@ class Editor:
             index = self.index
         self.show_page(index)
 
+    def click_page(self, event):
+        if self.tool in ("移動", "テキスト選択"):
+            return self.open_page_link(event)
+        return self.end_drag(event)
+
+    def link_at_event(self, event):
+        if self.exporting or self.document is None or not self.page_layout:
+            return None
+        x, y = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+        number = bisect_right(self.page_tops, y) - 1
+        if number < 0:
+            return None
+        layout = self.page_layout[number]
+        if not (layout.x <= x < layout.x + layout.width and layout.y <= y < layout.y + layout.height):
+            return None
+        point = ((x - layout.x) / layout.scale, (y - layout.y) / layout.scale)
+        return web_link_at(self.document[number], point, self.marks)
+
+    def update_link_cursor(self, event):
+        if self.tool not in ("移動", "テキスト選択") or self.drag is not None:
+            return
+        cursor = "hand2" if self.link_at_event(event) else ("fleur" if self.tool == "移動" else "xterm")
+        self.canvas.configure(cursor=cursor)
+
     def open_page_link(self, event):
-        if self.exporting or self.document is None or self.image_size is None:
+        if (self.pointer_start is None or self.pointer_moved
+                or math.dist(self.pointer_start, (event.x, event.y)) >= 3):
             return self.end_drag(event)
-        point = self.point_at(event)
-        if point is None or self.pointer_start is None or math.dist(self.pointer_start, (event.x, event.y)) >= 3:
-            return self.end_drag(event)
-        masks = [pdf.Rect(box) for mark in self.marks if mark.page == self.index and mark.tool == "墨消し"
-                 for box in mark.boxes]
-        for bounds, url in page_links(self.document[self.index], self.marks):
-            if pdf.Point(point) in bounds and is_web_url(url) and not any(bounds.intersects(mask) for mask in masks):
-                self.cancel_drag()
-                webbrowser.open(url)
-                return "break"
+        url = self.link_at_event(event)
+        if url:
+            self.cancel_drag()
+            try:
+                if not webbrowser.open(url):
+                    self.set_status(self.status, "Web リンクを開けませんでした")
+            except (OSError, webbrowser.Error):
+                self.set_status(self.status, "Web リンクを開けませんでした")
+            return "break"
         return self.end_drag(event)
 
     def show_page(self, index):
@@ -2314,6 +2470,7 @@ class Editor:
         self.destroy_window()
 
     def destroy_window(self):
+        self.cancel_search()
         if self.document is not None:
             self.document.close()
         self.executor.shutdown(wait=False)
@@ -2332,7 +2489,21 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--smoke-test"]:
         root.withdraw()
         root.update()
-        editor.destroy_window()
+        # Check the spawned MuPDF worker in the frozen desktop app as well as
+        # startup: PyInstaller's multiprocessing support differs across OSes.
+        with pdf.open() as sample:
+            sample.new_page().insert_text((30, 50), "PDFDesk smoke test")
+            data = sample.tobytes()
+        try:
+            with ProcessPoolExecutor(
+                max_workers=1, mp_context=get_context("spawn"),
+                initializer=initialize_search_worker, initargs=(data, None, ()),
+            ) as pool:
+                hits = pool.submit(search_worker_pages, (0,), "smoke test").result(timeout=30)
+                if len(hits) != 1 or hits[0][0] != 0:
+                    raise RuntimeError("Packaged search worker smoke test failed.")
+        finally:
+            editor.destroy_window()
         sys.exit(0)
     if len(sys.argv) > 1:
         root.after_idle(editor.load, Path(sys.argv[1]))
