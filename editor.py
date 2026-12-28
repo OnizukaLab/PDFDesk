@@ -2489,7 +2489,21 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--smoke-test"]:
         root.withdraw()
         root.update()
-        editor.destroy_window()
+        # Check the spawned MuPDF worker in the frozen desktop app as well as
+        # startup: PyInstaller's multiprocessing support differs across OSes.
+        with pdf.open() as sample:
+            sample.new_page().insert_text((30, 50), "PDFDesk smoke test")
+            data = sample.tobytes()
+        try:
+            with ProcessPoolExecutor(
+                max_workers=1, mp_context=get_context("spawn"),
+                initializer=initialize_search_worker, initargs=(data, None, ()),
+            ) as pool:
+                hits = pool.submit(search_worker_pages, (0,), "smoke test").result(timeout=30)
+                if len(hits) != 1 or hits[0][0] != 0:
+                    raise RuntimeError("Packaged search worker smoke test failed.")
+        finally:
+            editor.destroy_window()
         sys.exit(0)
     if len(sys.argv) > 1:
         root.after_idle(editor.load, Path(sys.argv[1]))
