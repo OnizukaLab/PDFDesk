@@ -79,6 +79,11 @@ TRANSLATIONS = {
     "ページ全体": ("Fit Page", "适应页面"),
     "文書内検索": ("Find in Document", "在文档中搜索"),
     "{count} 件": ("{count} matches", "{count} 条结果"),
+    "{page} ページ": ("Page {page}", "第 {page} 页"),
+    "検索中…": ("Searching…", "搜索中…"),
+    "検索未完了": ("Incomplete", "未完成"),
+    "検索を完了できませんでした · {error}": ("Search could not finish · {error}", "搜索未完成 · {error}"),
+    "Web リンクを開けませんでした": ("Could not open web link", "无法打开网页链接"),
     "{page} ページ  ·  {snippet}": ("Page {page}  ·  {snippet}", "第 {page} 页  ·  {snippet}"),
     "実行ファイル…": ("Choose CLI…", "选择程序…"),
     "PDF情報を添付": ("Attach PDF information", "附上 PDF 信息"),
@@ -258,7 +263,10 @@ TRANSLATIONS = {
         "Ctrl+V (with no highlight selected) / Ctrl+B   Next / previous page",
         "Ctrl+V（未选择高亮时） / Ctrl+B   下一页／上一页",
     ),
-    "Ctrl+クリック   Web リンクを開く": ("Ctrl+click   Open web link", "Ctrl+单击   打开网页链接"),
+    "クリック（移動・テキスト選択） / Ctrl+クリック   Web リンクを開く": (
+        "Click (Pan / Select text) or Ctrl+click   Open web link",
+        "单击（移动 / 文本选择）或 Ctrl+单击   打开网页链接",
+    ),
     "ハイライトの色を選び、文字の上からドラッグ": (
         "Choose a highlight color and start dragging on text", "选择高亮颜色，然后从文字上开始拖动",
     ),

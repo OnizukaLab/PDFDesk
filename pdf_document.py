@@ -165,26 +165,90 @@ def preview_highlights(base, marks, scale):
     return image
 
 
+def group_comment_notes(document, marks):
+    """Group duplicate comments for the same target without modifying annotations."""
+    notes = sorted((note for note in highlight_notes(document, marks) if note.text.strip()),
+                   key=lambda note: (note.page, note.boxes[0][1], note.boxes[0][0]))
+    counts = {}
+    for note in notes:
+        text = " ".join(note.text.split())
+        counts[text] = counts.get(text, 0) + 1
+    groups = {}
+    for note in notes:
+        text = " ".join(note.text.split())
+        key = note.key
+        if counts[text] > 1:
+            # Dictionary comments already identify their target, even when the
+            # highlighting spans several glyphs or the PDF text is malformed.
+            if re.match(r'^"[^"]+" is not in the English dictionary\.', text):
+                key = ("dictionary", text)
+            else:
+                target = text_in_highlight(document[note.page], note.boxes, marks)
+                if target:
+                    key = ("comment", text, target)
+        groups.setdefault(key, []).append(note)
+    return tuple(tuple(group) for group in groups.values())
+
+
+def search_page(page, phrase, marks=()):
+    if not phrase:
+        return
+    transform = page.rotation_matrix
+    unrotated = page.rect * page.derotation_matrix
+    masks = highlight_redaction_masks(page, marks)
+    matches = page.search_for(phrase)
+    if not matches:
+        return
+    # Reuse the page's text representation for all snippets rather than
+    # interpreting the entire PDF page once for every match.
+    textpage = page.get_textpage() if not masks else None
+    contexts = {}
+    folded = phrase.casefold()
+    for match in matches:
+        bounds = match * transform
+        if any(bounds.intersects(box) for box in masks):
+            continue
+        line = pdf.Rect(unrotated.x0, match.y0 - 1, unrotated.x1, match.y1 + 1)
+        key = tuple(line)
+        if key not in contexts:
+            text = (page.get_textbox(line, textpage=textpage) if textpage is not None
+                    else extract_text(page, masks, clip=line))
+            contexts[key] = " ".join(text.split())
+        context = contexts[key]
+        position = context.casefold().find(folded)
+        start = max(0, position - 17)
+        snippet = ("…" if start else "") + context[start:start + 45]
+        if len(context) > start + 45:
+            snippet += "…"
+        yield page.number, bounds, snippet or phrase
+
+
 def search_document(document, phrase, marks=()):
-    redactions = {}
-    for mark in marks:
-        if mark.tool == "墨消し":
-            redactions.setdefault(mark.page, []).extend(pdf.Rect(box) for box in mark.boxes)
     for page in document:
-        transform = page.rotation_matrix
-        unrotated = page.rect * page.derotation_matrix
-        masks = redactions.get(page.number, ())
-        for match in page.search_for(phrase):
-            bounds = match * transform
-            if not any(bounds.intersects(box) for box in masks):
-                line = pdf.Rect(unrotated.x0, match.y0 - 1, unrotated.x1, match.y1 + 1)
-                context = " ".join(extract_text(page, masks, clip=line).split())
-                position = context.casefold().find(phrase.casefold())
-                start = max(0, position - 17)
-                snippet = ("…" if start else "") + context[start:start + 45]
-                if len(context) > start + 45:
-                    snippet += "…"
-                yield page.number, bounds, snippet or phrase
+        yield from search_page(page, phrase, marks)
+
+
+def search_page_order(page_count, current_page):
+    """Visit the current page, then subsequent pages, wrapping once."""
+    return chain(range(current_page, page_count), range(current_page))
+
+
+# ProcessPoolExecutor initializer and task. MuPDF documents must never be
+# shared with a thread or another process; each worker opens its own snapshot.
+_search_document = None
+_search_marks = ()
+
+
+def initialize_search_worker(data, password, marks):
+    global _search_document, _search_marks
+    _search_document = open_document(data, password)
+    _search_marks = marks
+    apply_document_edits(_search_document, marks)
+
+
+def search_worker_pages(numbers, phrase):
+    return [hit for number in numbers
+            for hit in search_page(_search_document[number], phrase, _search_marks)]
 
 
 def page_text_for_chat(page, marks):
@@ -542,6 +606,16 @@ def page_links(page, marks):
                 if isinstance(edit, LinkEdit):
                     for bounds in edit.boxes:
                         yield pdf.Rect(bounds) * page.rotation_matrix, edit.url
+
+
+def web_link_at(page, point, marks=()):
+    position = pdf.Point(point)
+    for bounds, url in page_links(page, marks):
+        if position in bounds and is_web_url(url):
+            masks = highlight_redaction_masks(page, marks)
+            if not any(bounds.intersects(mask) for mask in masks):
+                return url
+    return None
 
 
 def apply_text_edits(document, marks):
